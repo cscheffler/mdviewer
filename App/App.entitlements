@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Sandbox off: this is a personal tool with full filesystem access.
+	     Turn it on (and add specific entitlements) if you ever ship to the
+	     Mac App Store. -->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+
+	<!-- Lets a debugger attach. Harmless for ad-hoc signed local builds;
+	     remove it if you ever notarize for distribution. -->
+	<key>com.apple.security.get-task-allow</key>
+	<true/>
+</dict>
+</plist>

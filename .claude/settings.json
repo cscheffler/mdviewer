@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(make:*)",
+      "Bash(swift build:*)",
+      "Bash(swift test:*)",
+      "Bash(swift package:*)",
+      "Bash(Scripts/bundle.sh)",
+      "Bash(Scripts/screenshot.sh)",
+      "Bash(codesign:*)",
+      "Bash(plutil:*)",
+      "Bash(iconutil:*)",
+      "Bash(pgrep:*)",
+      "Bash(pkill:*)",
+      "Bash(open:*)"
+    ]
+  }
+}
