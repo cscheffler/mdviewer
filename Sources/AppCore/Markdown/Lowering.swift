@@ -77,8 +77,9 @@ struct Lowering {
                          items: lowerItems(Array(list.listItems)), lines: span(markup))
 
         case let quote as Markdown.BlockQuote:
-            return .blockQuote(blocks: quote.children.compactMap { lowerBlock($0) },
-                               lines: span(markup))
+            let quoted = quote.children.compactMap { lowerBlock($0) }
+            return callout(from: quoted, lines: span(markup))
+                ?? .blockQuote(blocks: quoted, lines: span(markup))
 
         case let table as Markdown.Table:
             return lowerTable(table, lines: span(markup))
@@ -189,6 +190,37 @@ struct Lowering {
         var end = range.upperBound.line
         if range.upperBound.column <= 1, end > start { end -= 1 }
         return LineSpan(start + lineOffset, end + lineOffset)
+    }
+
+
+    // MARK: - Callouts
+
+    /// A blockquote whose first paragraph opens with `[!TYPE]` is a callout
+    /// (§3.3). An optional title follows on the same line; `-` and `+` mark it
+    /// collapsed or expanded. An unrecognised type stays a plain blockquote —
+    /// the way the syntax degrades in every other renderer.
+    private func callout(from blocks: [Block], lines: LineSpan) -> Block? {
+        guard case .paragraph(let inlines, let paragraphLines)? = blocks.first,
+              case .text(let leading)? = inlines.first,
+              let marker = CalloutMarker(leading)
+        else { return nil }
+
+        var remaining = Array(inlines.dropFirst())
+        // Whatever followed the marker on its own line is the title; the rest
+        // of the paragraph stays as the callout's first block.
+        if case .softBreak? = remaining.first { remaining.removeFirst() }
+
+        var body = Array(blocks.dropFirst())
+        if !remaining.isEmpty {
+            body.insert(.paragraph(inlines: remaining, lines: paragraphLines), at: 0)
+        }
+        return .callout(
+            kind: marker.kind,
+            title: marker.trailing.isEmpty ? nil : marker.trailing,
+            collapsed: marker.collapsed,
+            blocks: body,
+            lines: lines
+        )
     }
 
     // MARK: - Inlines
@@ -323,5 +355,28 @@ struct Lowering {
     /// Columns are 1-indexed in cmark and 0-indexed in `InlineSpan`.
     private func precedes(_ span: InlineSpan, _ location: SourceLocation) -> Bool {
         (span.line, span.columns.lowerBound + 1) < (location.line, location.column)
+    }
+}
+
+
+/// Parses a callout opener: `[!TYPE]`, `[!TYPE]-`, `[!TYPE]+ Title`.
+private struct CalloutMarker {
+    let kind: CalloutKind
+    let collapsed: Bool?
+    let trailing: String
+
+    init?(_ text: String) {
+        guard text.hasPrefix("[!"), let close = text.firstIndex(of: "]") else { return nil }
+        let name = text[text.index(text.startIndex, offsetBy: 2)..<close].lowercased()
+        guard let kind = CalloutKind(rawValue: name) else { return nil }
+        self.kind = kind
+
+        var rest = text[text.index(after: close)...]
+        switch rest.first {
+        case "-": collapsed = true; rest = rest.dropFirst()
+        case "+": collapsed = false; rest = rest.dropFirst()
+        default: collapsed = nil
+        }
+        trailing = rest.trimmingCharacters(in: .whitespaces)
     }
 }

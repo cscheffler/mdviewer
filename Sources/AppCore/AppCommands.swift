@@ -3,6 +3,12 @@ import SwiftUI
 /// Menu bar (§9.3). Attach with `.commands { AppCommands(workspace:) }`.
 public struct AppCommands: Commands {
     private let workspace: Workspace
+    @AppStorage(FootnotePlacement.defaultsKey) private var footnotePlacement = FootnotePlacement.endOfDocument
+
+    /// §3.5's three modes. M5 moves this into the settings window.
+    private var footnoteBinding: Binding<FootnotePlacement> {
+        Binding(get: { footnotePlacement }, set: { footnotePlacement = $0 })
+    }
 
     public init(workspace: Workspace) {
         self.workspace = workspace
@@ -56,6 +62,12 @@ public struct AppCommands: Commands {
         CommandGroup(after: .windowList) {
             Button("MDViewer Window") { MainWindow.present() }
                 .keyboardShortcut("0", modifiers: .command)
+        }
+
+        CommandMenu("View") {
+            Picker("Footnotes", selection: footnoteBinding) {
+                ForEach(FootnotePlacement.allCases) { Text($0.label).tag($0) }
+            }
         }
 
         CommandMenu("Navigate") {

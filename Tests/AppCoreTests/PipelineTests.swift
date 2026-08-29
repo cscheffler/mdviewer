@@ -121,6 +121,40 @@ struct PipelineTests {
         #expect(result.html.contains("<h1 data-src-line=\"5\" data-src-end=\"5\">Body</h1>"))
     }
 
+    // MARK: - Callouts (§3.3)
+
+    @Test("A recognised callout type becomes a callout, not a blockquote")
+    func calloutRecognised() {
+        let out = html("> [!NOTE] Worth knowing\n> Body text.\n")
+        #expect(out.contains("class=\"callout callout-note\""))
+        #expect(out.contains("<summary>Worth knowing</summary>"))
+        #expect(out.contains("Body text."))
+        #expect(!out.contains("<blockquote"))
+    }
+
+    @Test("An untitled callout falls back to its kind as the heading")
+    func calloutUntitled() {
+        let out = html("> [!warning]\n> Careful.\n")
+        #expect(out.contains("callout-warning"))
+        #expect(out.contains("<summary>Warning</summary>"))
+    }
+
+    @Test("A collapse marker sets the details state")
+    func calloutCollapsed() {
+        #expect(html("> [!TIP]- Hidden\n> Body.\n").contains("<details><summary>"))
+        #expect(html("> [!TIP]+ Shown\n> Body.\n").contains("<details open>"))
+    }
+
+    /// The syntax degrades to a plain blockquote everywhere else, so an
+    /// unrecognised type must not be swallowed.
+    @Test("An unrecognised type stays a blockquote with its text intact")
+    func calloutUnknownKind() {
+        let out = html("> [!NONSENSE] Title\n> Body.\n")
+        #expect(out.contains("<blockquote"))
+        #expect(out.contains("[!NONSENSE]"))
+        #expect(!out.contains("callout"))
+    }
+
     @Test("Maths and wiki-links survive as their own nodes")
     func inlineExtensions() {
         let out = html("Let $x^2$ be [[Target|label]].\n")
@@ -172,7 +206,11 @@ struct PipelineTests {
     func footnoteDefinitions() {
         let out = html("Ref[^a]\n\nAfter.\n\n[^a]: The **body** text.\n")
         #expect(out.contains("<a href=\"#fn-a\" id=\"fnref-a\">1</a>"))
-        #expect(out.contains("<aside class=\"footnote\" id=\"fn-a\" data-footnote=\"a\""))
+        // The aside carries no `id`: §3.5 shows the definition inline, in a
+        // trailing section, or in the margin, and only the copy on screen may
+        // own `fn-a`. The bridge assigns it after placement.
+        #expect(out.contains("<aside class=\"footnote\" data-footnote=\"a\""))
+        #expect(!out.contains("id=\"fn-a\""))
         #expect(out.contains("The <strong>body</strong> text."))
 
         // The aside sits directly after the block that referred to it.

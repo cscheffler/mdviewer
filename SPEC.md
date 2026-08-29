@@ -393,7 +393,6 @@ trailing section.
 | Mode | Mechanism |
 |---|---|
 | `endOfDocument` (default) | JS moves every `<aside>` into a trailing `<section class="footnotes">` as an ordered list, adding back-links. |
-
 | `afterBlock` | No movement; the emitted position is the final one. |
 | `margin` | JS moves each `<aside>` into the right margin, aligned to its reference, pushing later notes down to resolve collisions. |
 

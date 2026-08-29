@@ -112,11 +112,12 @@ struct HTMLRenderer {
             return "<div class=\"math-display\"\(line)>\(escape(tex))</div>"
 
         case .footnoteDefinition(let id, let blocks, _):
-            // The id is what the reference's `#fn-…` link resolves to; the
-            // `data-footnote` mark is what §7.1's collector and M2's hoisting
-            // recognise the aside by.
+            // No `id` here: §3.5 presents the definition inline, in a trailing
+            // section, or in the margin, and only the copy actually on screen
+            // may own `fn-…` — two elements sharing it would break the
+            // reference link. The bridge assigns it after placement.
             return """
-            <aside class="footnote" id="fn-\(escape(id))" data-footnote="\(escape(id))"\(line)>\
+            <aside class="footnote" data-footnote="\(escape(id))"\(line)>\
             \(blocks.map(fragment).joined())</aside>
             """
 

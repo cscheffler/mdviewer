@@ -77,3 +77,83 @@ img { max-width: 100%; height: auto; }
 .raw-html { display: contents; }
 
 #placeholder { opacity: 0.45; font-style: italic; }
+
+/* ── Maths (§3.4) ─────────────────────────────────────────────────────────── */
+.math-display { margin: 1.2em 0; }
+.katex-display { margin: 0; }
+/* A TeX failure shows in red with its source legible, never blank (§16). */
+.math-error { color: #c2410c; font-family: var(--mono-font); font-size: 0.9em; }
+.katex-error { color: #c2410c; }
+
+/* ── Callouts (§3.3) ──────────────────────────────────────────────────────── */
+.callout {
+  --accent: #3a6fd8;
+  margin: 0 0 1.2em;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-left: 3px solid var(--accent);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  padding: 0.7em 0.95em;
+}
+.callout-tip       { --accent: #1a9c5b; }
+.callout-important { --accent: #8250df; }
+.callout-warning   { --accent: #bf8700; }
+.callout-caution   { --accent: #cf222e; }
+
+.callout summary {
+  font-weight: 600;
+  color: var(--accent);
+  cursor: default;
+  list-style: none;
+  margin-bottom: 0.4em;
+}
+.callout summary::-webkit-details-marker { display: none; }
+.callout details:not([open]) summary { margin-bottom: 0; }
+.callout > details > *:last-child { margin-bottom: 0; }
+
+/* ── Footnotes (§3.5) ─────────────────────────────────────────────────────── */
+/* Definitions are emitted inline, where afterBlock needs them; the other two
+   modes present a copy elsewhere and hide the original. */
+aside.footnote {
+  font-size: 0.9em;
+  color: color-mix(in srgb, currentColor 72%, transparent);
+  border-left: 2px solid var(--rule);
+  padding-left: 0.8em;
+  margin: 0.6em 0 1.2em;
+}
+aside.footnote > *:last-child { margin-bottom: 0; }
+body[data-footnotes="endOfDocument"] #content aside.footnote,
+body[data-footnotes="margin"] #content aside.footnote { display: none; }
+
+#footnotes:not(:empty) {
+  max-width: var(--measure);
+  margin-top: 2.5em;
+  padding-top: 1.2em;
+  border-top: 1px solid var(--rule);
+  font-size: 0.9em;
+  color: color-mix(in srgb, currentColor 72%, transparent);
+}
+.footnote-list { padding-left: 1.4em; }
+.footnote-list li { margin-bottom: 0.5em; }
+.footnote-list li > *:last-child { margin-bottom: 0; }
+.footnote-back { margin-left: 0.4em; text-decoration: none; }
+
+#margin-notes { position: absolute; top: 0; right: 0; width: 15rem; }
+.margin-note {
+  position: absolute;
+  right: 1.5rem;
+  width: 13.5rem;
+  border-left: 2px solid var(--rule);
+  font-size: 0.82em;
+}
+body[data-footnotes="margin"] { padding-right: 17rem; position: relative; }
+
+/* Margin mode degrades below a pane width; say so rather than look broken. */
+body[data-footnote-degraded="1"] #content::after {
+  content: "Margin footnotes need a wider pane — showing them after each block.";
+  display: block;
+  margin-top: 2em;
+  font-size: 0.82em;
+  font-style: italic;
+  opacity: 0.55;
+}

@@ -100,6 +100,134 @@
     window.scrollBy(0, el.getBoundingClientRect().top - anchor.offset);
   }
 
+
+  // ── Typesetting ──────────────────────────────────────────────────────────
+  // Runs over the morph's inserted nodes only. With a whole-body swap every
+  // node is "inserted" and this would re-typeset the document on every
+  // keystroke, which is why §4.2 insists the morph is keyed (§12).
+
+  function typeset(nodes) {
+    for (const node of nodes) {
+      const maths = node.matches(".math-inline, .math-display")
+        ? [node]
+        : Array.from(node.querySelectorAll(".math-inline, .math-display"));
+      for (const el of maths) {
+        if (el.dataset.typeset) continue;
+        const tex = el.textContent;
+        try {
+          // throwOnError:false renders a failure in red with the source still
+          // legible, rather than blanking the equation (§16).
+          katex.render(tex, el, {
+            displayMode: el.classList.contains("math-display"),
+            throwOnError: false,
+            errorColor: "#c2410c",
+          });
+        } catch (error) {
+          el.classList.add("math-error");
+          el.textContent = tex;
+        }
+        el.dataset.typeset = "1";
+      }
+
+      const code = node.matches("pre > code")
+        ? [node]
+        : Array.from(node.querySelectorAll("pre > code"));
+      for (const el of code) {
+        if (el.dataset.highlighted) continue;
+        try { hljs.highlightElement(el); } catch (error) { /* leave it plain */ }
+      }
+    }
+  }
+
+  // ── Footnote placement (§3.5) ────────────────────────────────────────────
+  // Definitions are emitted where `afterBlock` needs them, inside their own
+  // block, and the other two modes present a copy elsewhere. Copying rather
+  // than moving keeps the keyed tree authoritative: a hoisted node moved out
+  // of #content would be orphaned the moment its block was replaced, and the
+  // morph would never see it again.
+
+  function host(id) {
+    let el = document.getElementById(id);
+    if (!el) {
+      el = document.createElement("div");
+      el.id = id;
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  const MARGIN_MIN_WIDTH = 900;   // §3.5: measured on the pane, not the window
+
+  function placeFootnotes(mode) {
+    const root = content();
+    const section = host("footnotes");
+    const margin = host("margin-notes");
+    section.replaceChildren();
+    margin.replaceChildren();
+
+    const asides = Array.from(root.querySelectorAll("aside.footnote"));
+    for (const aside of asides) aside.removeAttribute("id");
+
+    // §3.5 measures the PANE, not the text column: #content is capped by
+    // --measure, so testing it would degrade at every width and margin mode
+    // would never appear.
+    const paneWidth = document.documentElement.clientWidth;
+    const degraded = mode === "margin" && paneWidth < MARGIN_MIN_WIDTH;
+    const effective = degraded ? "afterBlock" : mode;
+    document.body.dataset.footnotes = effective;
+    document.body.dataset.footnoteDegraded = degraded ? "1" : "";
+
+    if (effective === "afterBlock" || asides.length === 0) {
+      for (const aside of asides) aside.id = "fn-" + aside.dataset.footnote;
+      return [];
+    }
+
+    const copies = [];
+    if (effective === "endOfDocument") {
+      const list = document.createElement("ol");
+      list.className = "footnote-list";
+      for (const aside of asides) {
+        const id = aside.dataset.footnote;
+        const item = document.createElement("li");
+        item.id = "fn-" + id;
+        item.innerHTML = aside.innerHTML;
+        const back = document.createElement("a");
+        back.className = "footnote-back";
+        back.href = "#fnref-" + id;
+        back.textContent = "↩";
+        // Into the last paragraph, not after it: appended as a sibling the
+        // link becomes the last child, the paragraph stays block-level, and
+        // the arrow drops onto a line of its own.
+        const tail = item.lastElementChild;
+        if (tail && tail.tagName === "P") tail.appendChild(back);
+        else item.appendChild(back);
+        list.appendChild(item);
+        copies.push(item);
+      }
+      section.appendChild(list);
+    } else {
+      let floor = 0;
+      for (const aside of asides) {
+        const id = aside.dataset.footnote;
+        const note = aside.cloneNode(true);
+        note.classList.add("margin-note");
+        note.id = "fn-" + id;
+        margin.appendChild(note);
+        copies.push(note);
+
+        const reference = root.querySelector('[id="fnref-' + CSS.escape(id) + '"]');
+        const top = reference
+          ? reference.getBoundingClientRect().top + window.scrollY - margin.getBoundingClientRect().top - window.scrollY
+          : floor;
+        // Push later notes down rather than letting them overlap (§3.5).
+        const placed = Math.max(top, floor);
+        note.style.top = placed + "px";
+        floor = placed + note.offsetHeight + 12;
+      }
+    }
+    return copies;
+  }
+
   window.mdv = {
     apply(payload) {
       const keys = payload.keys || [];
@@ -107,6 +235,10 @@
       const html = payload.html || {};
       const anchor = topAnchor();
       const result = morph(keys, lines, html);
+      typeset(result.inserted);
+      // Hoisting runs *after* the morph, over the post-morph tree: the morph
+      // diffs freshly emitted HTML in which asides are still inline (§3.5).
+      typeset(placeFootnotes(payload.footnoteMode || "endOfDocument"));
       restore(anchor);
       const placeholder = document.getElementById("placeholder");
       if (placeholder) placeholder.hidden = keys.length > 0;

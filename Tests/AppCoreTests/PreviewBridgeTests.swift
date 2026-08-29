@@ -8,13 +8,24 @@ import WebKit
 @MainActor
 @Suite("Preview bridge morph")
 struct PreviewBridgeTests {
-    private func loadedWebView(height: CGFloat = 0) async throws -> WKWebView {
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 600, height: height))
-        webView.loadHTMLString(PreviewPane.shell, baseURL: nil)
-        for _ in 0..<200 {
+    /// Held for the lifetime of each test: WKWebView keeps only a weak
+    /// reference to a scheme handler.
+    private static nonisolated(unsafe) var handlers: [PreviewSchemeHandler] = []
+
+    private func loadedWebView(width: CGFloat = 600, height: CGFloat = 0) async throws -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        let handler = PreviewSchemeHandler { PreviewPane.shell }
+        Self.handlers.append(handler)
+        configuration.setURLSchemeHandler(handler, forURLScheme: PreviewSchemeHandler.scheme)
+
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: width, height: height),
+                                configuration: configuration)
+        webView.load(URLRequest(url: PreviewSchemeHandler.shellURL))
+        for _ in 0..<300 {
             if webView.isLoading == false,
-               let ready = try? await webView.evaluateJavaScript("typeof window.mdv"),
-               ready as? String == "object" {
+               let ready = try? await webView.evaluateJavaScript(
+                   "typeof window.mdv === 'object' && typeof katex === 'object' && typeof hljs === 'object'"),
+               ready as? Bool == true {
                 return webView
             }
             try await Task.sleep(for: .milliseconds(20))
@@ -201,5 +212,135 @@ struct PreviewBridgeTests {
         """) as? Int
         #expect(after != nil)
         #expect(abs((after ?? 0) - anchorTop) <= 1, "the anchored block must not move")
+    }
+}
+
+/// M2: the assets the scheme handler serves, and what the bridge does with them.
+@MainActor
+@Suite("Preview extensions")
+struct PreviewExtensionsTests {
+    private static nonisolated(unsafe) var handlers: [PreviewSchemeHandler] = []
+
+    private func page(_ source: String, width: CGFloat = 1200,
+                      footnotes: FootnotePlacement = .endOfDocument) async throws -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        let handler = PreviewSchemeHandler { PreviewPane.shell }
+        Self.handlers.append(handler)
+        configuration.setURLSchemeHandler(handler, forURLScheme: PreviewSchemeHandler.scheme)
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: width, height: 900),
+                                configuration: configuration)
+        webView.load(URLRequest(url: PreviewSchemeHandler.shellURL))
+
+        for _ in 0..<300 {
+            if webView.isLoading == false,
+               let ready = try? await webView.evaluateJavaScript(
+                   "typeof window.mdv === 'object' && typeof katex === 'object' && typeof hljs === 'object'"),
+               ready as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let blocks = MarkdownPipeline.render(source).blocks
+        var html: [String: String] = [:]
+        for block in blocks { html[block.key] = block.html }
+        let payload: [String: Any] = [
+            "keys": blocks.map(\.key), "lines": blocks.map(\.line),
+            "html": html, "footnoteMode": footnotes.rawValue,
+        ]
+        _ = try await webView.callAsyncJavaScript(
+            "return window.mdv.apply(payload);", arguments: ["payload": payload],
+            contentWorld: .page
+        )
+        return webView
+    }
+
+    private func query(_ webView: WKWebView, _ js: String) async throws -> String {
+        let value = try await webView.evaluateJavaScript(js)
+        return (value as? String) ?? String(describing: value ?? "")
+    }
+
+    @Test("The scheme handler serves KaTeX and highlight.js from the bundle")
+    func assetsLoad() async throws {
+        let webView = try await page("# Hi\n")
+        #expect(try await query(webView, "typeof katex.render") == "function")
+        #expect(try await query(webView, "typeof hljs.highlightElement") == "function")
+    }
+
+    @Test("Inline and display maths are typeset by KaTeX")
+    func mathsTypeset() async throws {
+        let webView = try await page("Inline $x^2$ here.\n\n$$\\frac{a}{b}$$\n")
+        // KaTeX replaces the TeX with its own markup.
+        #expect(try await query(webView, "document.querySelectorAll('.katex').length") == "2")
+        #expect(try await query(webView, "document.querySelectorAll('.katex-display').length") == "1")
+    }
+
+    @Test("Invalid TeX renders in red with its source visible, never blank")
+    func brokenMathsIsVisible() async throws {
+        let webView = try await page("Broken $\\frac{a}{$ here.\n")
+        let text = try await query(webView, "document.getElementById('content').textContent")
+        #expect(!text.isEmpty)
+        #expect(try await query(webView, "document.querySelectorAll('.katex-error').length") != "0")
+    }
+
+    @Test("Fenced code is highlighted by language")
+    func codeHighlighted() async throws {
+        let webView = try await page("```swift\nlet x = 1\n```\n")
+        #expect(try await query(webView, "document.querySelectorAll('pre code .hljs-keyword').length") != "0")
+    }
+
+    @Test("Callouts render as their own element with the right kind")
+    func calloutsRender() async throws {
+        let webView = try await page("> [!WARNING] Mind this\n> Body text.\n")
+        #expect(try await query(webView, "document.querySelectorAll('.callout.callout-warning').length") == "1")
+        #expect(try await query(webView, "document.querySelector('.callout summary').textContent") == "Mind this")
+    }
+
+    private static let footnoteDoc = "Text with a note.[^a]\n\nMore.\n\n[^a]: The note body.\n"
+
+    @Test("endOfDocument collects notes into a trailing list with back-links")
+    func endOfDocumentMode() async throws {
+        let webView = try await page(Self.footnoteDoc, footnotes: .endOfDocument)
+        #expect(try await query(webView, "document.querySelectorAll('#footnotes .footnote-list li').length") == "1")
+        #expect(try await query(webView, "document.querySelectorAll('#footnotes .footnote-back').length") == "1")
+        // Exactly one element may own the reference target.
+        #expect(try await query(webView, "document.querySelectorAll('#fn-a').length") == "1")
+    }
+
+    @Test("afterBlock leaves the note where it was emitted")
+    func afterBlockMode() async throws {
+        let webView = try await page(Self.footnoteDoc, footnotes: .afterBlock)
+        #expect(try await query(webView, "document.querySelectorAll('#content aside.footnote').length") == "1")
+        #expect(try await query(webView, "document.querySelectorAll('#footnotes .footnote-list').length") == "0")
+        #expect(try await query(webView, "document.querySelectorAll('#fn-a').length") == "1")
+    }
+
+    @Test("margin places notes in the margin, aligned to their reference")
+    func marginMode() async throws {
+        let webView = try await page(Self.footnoteDoc, width: 1200, footnotes: .margin)
+        #expect(try await query(webView, "document.body.dataset.footnotes") == "margin")
+        #expect(try await query(webView, "document.querySelectorAll('#margin-notes .margin-note').length") == "1")
+
+        // Presence is not placement: assert it sits to the right of the text
+        // column and vertically near the reference that produced it.
+        let toTheRight = try await query(webView, """
+        document.querySelector('.margin-note').getBoundingClientRect().left
+          > document.getElementById('content').getBoundingClientRect().right - 1
+        """)
+        #expect(toTheRight == "1" || toTheRight == "true")
+
+        let alignment = try await query(webView, """
+        Math.abs(document.querySelector('.margin-note').getBoundingClientRect().top
+               - document.getElementById('fnref-a').getBoundingClientRect().top) < 60
+        """)
+        #expect(alignment == "1" || alignment == "true")
+    }
+
+    /// SPEC 3.5: the threshold is the pane's width, and a degraded mode says so
+    /// rather than silently looking like the setting is broken.
+    @Test("margin degrades to afterBlock in a narrow pane, and says so")
+    func marginDegrades() async throws {
+        let webView = try await page(Self.footnoteDoc, width: 500, footnotes: .margin)
+        #expect(try await query(webView, "document.body.dataset.footnotes") == "afterBlock")
+        #expect(try await query(webView, "document.body.dataset.footnoteDegraded") == "1")
+        #expect(try await query(webView, "document.querySelectorAll('#margin-notes .margin-note').length") == "0")
     }
 }
