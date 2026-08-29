@@ -18,6 +18,42 @@ public final class TabModel: Identifiable {
         self.document = document
     }
 
+    // MARK: - Rendering
+
+    /// Stamped onto each render so a slow render of an older revision cannot
+    /// land after a fast render of a newer one and morph the DOM backwards
+    /// (§3.6). The race only shows up on large documents.
+    public private(set) var renderGeneration = 0
+    public private(set) var rendered: RenderResult?
+
+    @ObservationIgnored private var renderTask: Task<Void, Never>?
+
+    public func isCurrent(generation: Int) -> Bool { generation == renderGeneration }
+
+    /// Debounced by default (§4.2); `debounce: .zero` renders immediately, for
+    /// the initial load where there is nothing to coalesce.
+    public func scheduleRender(debounce: Duration = .milliseconds(120)) {
+        renderTask?.cancel()
+        renderGeneration += 1
+        let generation = renderGeneration
+        let source = document.text
+
+        renderTask = Task { [weak self] in
+            if debounce > .zero {
+                try? await Task.sleep(for: debounce)
+                if Task.isCancelled { return }
+            }
+            // The AST is built, used and discarded inside this call; only the
+            // Sendable RenderResult crosses back (§3.6).
+            let result = await Task.detached(priority: .userInitiated) {
+                MarkdownPipeline.render(source)
+            }.value
+
+            guard let self, self.isCurrent(generation: generation) else { return }
+            self.rendered = result
+        }
+    }
+
     public var title: String { document.displayName }
     public var isDirty: Bool { document.isDirty }
 }

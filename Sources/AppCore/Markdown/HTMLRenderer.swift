@@ -1,0 +1,203 @@
+import Foundation
+
+/// Render tree to HTML (§3.4). Every block carries `data-src-line`, which is
+/// the scroll-sync anchor set (§7) and survives into the export.
+struct HTMLRenderer {
+    /// Top-level blocks are emitted separately so §4.2 can diff them by content
+    /// hash. Nested blocks are inlined into their parent's fragment.
+    func render(_ blocks: [Block]) -> [RenderedBlock] {
+        blocks.map { block in
+            let html = fragment(block)
+            return RenderedBlock(key: Self.contentKey(html), line: block.line, html: html)
+        }
+    }
+
+    /// Hashes the fragment with every `data-src-line` attribute elided.
+    ///
+    /// Hashing the raw HTML would fold the line number into the key, so
+    /// pressing Return would re-key every block below the caret — the whole
+    /// document re-typeset the morph exists to prevent (§4.2). Lines are
+    /// patched onto surviving nodes as a cheap attribute write instead.
+    static func contentKey(_ html: String) -> String {
+        let marker = Array(" data-src-line=\"".utf8)
+        let bytes = Array(html.utf8)
+        var kept: [UInt8] = []
+        kept.reserveCapacity(bytes.count)
+        var index = 0
+        while index < bytes.count {
+            if index + marker.count <= bytes.count,
+               Array(bytes[index..<(index + marker.count)]) == marker {
+                index += marker.count
+                while index < bytes.count, bytes[index] != UInt8(ascii: "\"") { index += 1 }
+                index += 1                      // closing quote
+                continue
+            }
+            kept.append(bytes[index])
+            index += 1
+        }
+        return hash(String(decoding: kept, as: UTF8.self))
+    }
+
+    /// FNV-1a: deterministic across processes, unlike Swift's seeded `Hasher`,
+    /// so a morph key means the same thing in a test as in the app.
+    static func hash(_ string: String) -> String {
+        var value: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in string.utf8 {
+            value ^= UInt64(byte)
+            value &*= 0x0000_0100_0000_01B3
+        }
+        return String(value, radix: 36)
+    }
+
+    // MARK: - Blocks
+
+    func fragment(_ block: Block) -> String {
+        let line = " data-src-line=\"\(block.line)\""
+        switch block {
+        case .heading(let level, let inlines, _):
+            return "<h\(level)\(line)>\(render(inlines))</h\(level)>"
+
+        case .paragraph(let inlines, _):
+            return "<p\(line)>\(render(inlines))</p>"
+
+        case .codeBlock(let language, let code, _):
+            let cls = language.map { " class=\"language-\(escape($0))\"" } ?? ""
+            return "<pre\(line)><code\(cls)>\(escape(code))</code></pre>"
+
+        case .list(let ordered, let start, let tight, let items, _):
+            let name = ordered ? "ol" : "ul"
+            let startAttr = ordered && start != 1 ? " start=\"\(start)\"" : ""
+            let cls = tight ? " class=\"tight\"" : ""
+            let body = items.map { item -> String in
+                let task = item.checkbox != nil ? " class=\"task\"" : ""
+                return "<li\(task)>\(itemContent(item, tight: tight))</li>"
+            }.joined()
+            return "<\(name)\(line)\(startAttr)\(cls)>\(body)</\(name)>"
+
+        case .table(let alignments, let head, let rows, _):
+            func cell(_ tag: String, _ inlines: [Inline], _ column: Int) -> String {
+                let alignment = column < alignments.count ? alignments[column] : .none
+                let style = alignment == .none ? "" : " style=\"text-align:\(alignment.rawValue)\""
+                return "<\(tag)\(style)>\(render(inlines))</\(tag)>"
+            }
+            let header = head.isEmpty ? "" :
+                "<thead><tr>\(head.enumerated().map { cell("th", $1, $0) }.joined())</tr></thead>"
+            let body = rows.map { row in
+                "<tr>\(row.enumerated().map { cell("td", $1, $0) }.joined())</tr>"
+            }.joined()
+            return "<table\(line)>\(header)<tbody>\(body)</tbody></table>"
+
+        case .blockQuote(let blocks, _):
+            return "<blockquote\(line)>\(blocks.map(fragment).joined())</blockquote>"
+
+        case .callout(let kind, let title, let collapsed, let blocks, _):
+            let openAttr = collapsed == true ? "" : " open"
+            let heading = title ?? kind.rawValue.capitalized
+            return """
+            <div class="callout callout-\(kind.rawValue)"\(line)>\
+            <details\(openAttr)><summary>\(escape(heading))</summary>\
+            \(blocks.map(fragment).joined())</details></div>
+            """
+
+        case .mathDisplay(let tex, _):
+            return "<div class=\"math-display\"\(line)>\(escape(tex))</div>"
+
+        case .footnoteDefinition(let id, let blocks, _):
+            return """
+            <aside class="footnote" data-footnote="\(escape(id))"\(line)>\
+            \(blocks.map(fragment).joined())</aside>
+            """
+
+        case .thematicBreak:
+            return "<hr\(line)>"
+
+        case .htmlBlock(let raw, _):
+            return "<div class=\"raw-html\"\(line)>\(raw)</div>"
+        }
+    }
+
+    /// In a tight list, CommonMark renders item paragraphs without `<p>`.
+    private func unwrapped(_ block: Block) -> String {
+        if case .paragraph(let inlines, _) = block { return render(inlines) }
+        return fragment(block)
+    }
+
+    /// A task checkbox goes *inside* the item's first paragraph, not before it.
+    /// A loose list wraps items in `<p>`, and a checkbox emitted outside that
+    /// block sits on its own line.
+    private func itemContent(_ item: ListItem, tight: Bool) -> String {
+        let box: String = switch item.checkbox {
+        case .checked: "<input type=\"checkbox\" checked disabled> "
+        case .unchecked: "<input type=\"checkbox\" disabled> "
+        case nil: ""
+        }
+        guard !box.isEmpty, let first = item.blocks.first,
+              case .paragraph(let inlines, let line) = first
+        else {
+            return box + item.blocks.map { tight ? unwrapped($0) : fragment($0) }.joined()
+        }
+        let head = tight
+            ? box + render(inlines)
+            : "<p data-src-line=\"\(line)\">\(box)\(render(inlines))</p>"
+        let rest = item.blocks.dropFirst().map { tight ? unwrapped($0) : fragment($0) }.joined()
+        return head + rest
+    }
+
+    // MARK: - Inlines
+
+    func render(_ inlines: [Inline]) -> String {
+        inlines.map(render).joined()
+    }
+
+    func render(_ inline: Inline) -> String {
+        switch inline {
+        case .text(let s):             escape(s)
+        case .emphasis(let c):         "<em>\(render(c))</em>"
+        case .strong(let c):           "<strong>\(render(c))</strong>"
+        case .strikethrough(let c):    "<del>\(render(c))</del>"
+        case .code(let s):             "<code>\(escape(s))</code>"
+        case .link(let destination, let title, let label):
+            "<a href=\"\(escape(destination))\"\(title.map { " title=\"\(escape($0))\"" } ?? "")>\(render(label))</a>"
+        case .image(let source, let title, let alt):
+            "<img src=\"\(escape(source))\" alt=\"\(escape(plainText(alt)))\"\(title.map { " title=\"\(escape($0))\"" } ?? "")>"
+        case .wikiLink(let target, let label, let resolved):
+            "<a class=\"wikilink\(resolved ? "" : " broken")\" data-target=\"\(escape(target))\">\(escape(label ?? target))</a>"
+        case .footnoteReference(let id, let number):
+            "<sup class=\"footnote-ref\"><a href=\"#fn-\(escape(id))\" id=\"fnref-\(escape(id))\">\(number)</a></sup>"
+        case .mathInline(let tex):     "<span class=\"math-inline\">\(escape(tex))</span>"
+        case .inlineHTML(let raw):     raw
+        case .softBreak:               "\n"
+        case .lineBreak:               "<br>"
+        }
+    }
+
+    func plainText(_ inlines: [Inline]) -> String {
+        inlines.map { inline in
+            switch inline {
+            case .text(let s), .code(let s), .mathInline(let s): s
+            case .emphasis(let c), .strong(let c), .strikethrough(let c): plainText(c)
+            case .link(_, _, let c), .image(_, _, let c): plainText(c)
+            case .wikiLink(let target, let label, _): label ?? target
+            case .footnoteReference(_, let n): String(n)
+            case .softBreak: " "
+            case .lineBreak: " "
+            case .inlineHTML: ""
+            }
+        }.joined()
+    }
+
+    func escape(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for character in s {
+            switch character {
+            case "&": out += "&amp;"
+            case "<": out += "&lt;"
+            case ">": out += "&gt;"
+            case "\"": out += "&quot;"
+            default: out.append(character)
+            }
+        }
+        return out
+    }
+}

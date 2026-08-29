@@ -1,0 +1,79 @@
+/* Baseline preview styling. M5 replaces these constants with the settings
+   custom properties of §8.3; the structure is already in that shape. */
+:root {
+  color-scheme: light dark;
+  --body-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --mono-font: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  --base-size: 16px;
+  --line-height: 1.65;
+  --measure: 42rem;
+  --rule: color-mix(in srgb, currentColor 15%, transparent);
+  --sunken: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 2rem 2.25rem 6rem;
+  font: var(--base-size)/var(--line-height) var(--body-font);
+  -webkit-font-smoothing: antialiased;
+}
+
+#content { max-width: var(--measure); }
+
+h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.8em 0 0.6em; font-weight: 600; }
+h1 { font-size: 2em; margin-top: 0; }
+h2 { font-size: 1.5em; }
+h3 { font-size: 1.25em; }
+h4, h5, h6 { font-size: 1em; }
+
+p { margin: 0 0 1em; }
+a { color: color-mix(in srgb, currentColor 35%, #3a6fd8); }
+
+ul, ol { margin: 0 0 1em; padding-left: 1.6em; }
+li { margin: 0.25em 0; }
+li.task { list-style: none; margin-left: -1.35em; }
+li.task input { margin-right: 0.45em; vertical-align: baseline; }
+li.task > p { margin-bottom: 0.35em; }
+ul.tight li, ol.tight li { margin: 0.1em 0; }
+
+code {
+  font: 0.88em/1.5 var(--mono-font);
+  background: var(--sunken);
+  padding: 0.12em 0.32em;
+  border-radius: 4px;
+}
+
+pre {
+  font: 0.85em/1.5 var(--mono-font);
+  background: var(--sunken);
+  padding: 0.85em 1em;
+  border-radius: 8px;
+  overflow-x: auto;
+  margin: 0 0 1.2em;
+}
+pre code { background: none; padding: 0; font-size: 1em; }
+
+blockquote {
+  margin: 0 0 1em;
+  padding: 0.1em 0 0.1em 1em;
+  border-left: 3px solid var(--rule);
+  color: color-mix(in srgb, currentColor 70%, transparent);
+}
+
+table { border-collapse: collapse; margin: 0 0 1.2em; display: block; overflow-x: auto; }
+th, td { border: 1px solid var(--rule); padding: 0.4em 0.7em; text-align: left; }
+th { font-weight: 600; background: var(--sunken); }
+
+hr { border: none; border-top: 1px solid var(--rule); margin: 2em 0; }
+
+img { max-width: 100%; height: auto; }
+
+.math-inline, .math-display { font-family: var(--mono-font); }
+.math-display { display: block; margin: 1em 0; text-align: center; }
+.wikilink.broken { color: #c2410c; text-decoration: underline dotted; }
+.footnote-ref a { text-decoration: none; }
+.raw-html { display: contents; }
+
+#placeholder { opacity: 0.45; font-style: italic; }
