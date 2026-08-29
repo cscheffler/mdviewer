@@ -16,7 +16,15 @@ OUT="${1:-$ROOT/build/screenshot.png}"
 [[ -d "$APP" ]] || { echo "error: $APP not found — run 'make bundle' first" >&2; exit 1; }
 
 # Relaunch fresh so the screenshot reflects the current build.
-pkill -f "$APP/Contents/MacOS/$APP_NAME" 2>/dev/null || true
+if pkill -f "$APP/Contents/MacOS/$APP_NAME" 2>/dev/null; then
+    # Launch Services needs a moment to forget a just-killed process, or the
+    # relaunch fails with -609.
+    for _ in $(seq 1 20); do
+        pgrep -f "$APP/Contents/MacOS/$APP_NAME" >/dev/null || break
+        sleep 0.1
+    done
+    sleep 0.4
+fi
 open -a "$APP"
 
 # Wait for a real window to appear.

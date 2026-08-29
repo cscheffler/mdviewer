@@ -1,26 +1,20 @@
 import AppCore
 import SwiftUI
 
-/// Entry point. Keep this file thin — it should only wire up scenes.
-/// All real code belongs in the AppCore library so it can be unit tested.
+/// Entry point. Scenes and wiring only — everything else lives in AppCore.
 @main
 struct MDViewerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var model = AppModel()
+    @State private var workspace = Workspace()
 
     var body: some Scene {
         WindowGroup {
             RootView()
-                .environment(model)
+                .environment(workspace)
+                .task { LaunchInbox.shared.attach(workspace) }
         }
-        .defaultSize(width: 900, height: 600)
-        .commands {
-            AppCommands(model: model)
-        }
-
-        Settings {
-            SettingsView()
-        }
+        .defaultSize(width: 1100, height: 720)
+        .commands { AppCommands(workspace: workspace) }
     }
 }
 
@@ -31,7 +25,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate()
     }
 
+    /// Every entry point — Finder, Dock drop, `open -a` — arrives here (§9.5).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        LaunchInbox.shared.receive(urls)
+    }
+
+    /// One window holds all session state, so closing it must not quit (§9.6).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
     }
 }
