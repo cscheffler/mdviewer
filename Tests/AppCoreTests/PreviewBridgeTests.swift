@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import WebKit
 @testable import AppCore
@@ -221,13 +222,16 @@ struct PreviewBridgeTests {
 struct PreviewExtensionsTests {
     private static nonisolated(unsafe) var handlers: [PreviewSchemeHandler] = []
 
-    private func page(_ source: String, width: CGFloat = 1200,
-                      footnotes: FootnotePlacement = .endOfDocument) async throws -> WKWebView {
+    /// A loaded shell with nothing applied yet, so a test can install a probe
+    /// before the document reaches the DOM.
+    private func shell(width: CGFloat = 1200, height: CGFloat = 900,
+                       documentDirectory: URL? = nil) async throws -> WKWebView {
         let configuration = WKWebViewConfiguration()
         let handler = PreviewSchemeHandler { PreviewPane.shell }
+        handler.documentDirectory = documentDirectory
         Self.handlers.append(handler)
         configuration.setURLSchemeHandler(handler, forURLScheme: PreviewSchemeHandler.scheme)
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: width, height: 900),
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: width, height: height),
                                 configuration: configuration)
         webView.load(URLRequest(url: PreviewSchemeHandler.shellURL))
 
@@ -235,27 +239,56 @@ struct PreviewExtensionsTests {
             if webView.isLoading == false,
                let ready = try? await webView.evaluateJavaScript(
                    "typeof window.mdv === 'object' && typeof katex === 'object' && typeof hljs === 'object'"),
-               ready as? Bool == true { break }
+               ready as? Bool == true { return webView }
             try await Task.sleep(for: .milliseconds(20))
         }
+        Issue.record("preview shell did not finish loading")
+        return webView
+    }
 
+    /// Mirrors `PreviewPane.Coordinator.apply`.
+    @discardableResult
+    private func apply(
+        _ source: String, to webView: WKWebView,
+        footnotes: FootnotePlacement = .endOfDocument,
+        documentSaved: Bool = true,
+        knowing known: [String] = []
+    ) async throws -> [String] {
         let blocks = MarkdownPipeline.render(source).blocks
+        var have: [String: Int] = [:]
+        for key in known { have[key, default: 0] += 1 }
+        var sent: [String: Int] = [:]
         var html: [String: String] = [:]
-        for block in blocks { html[block.key] = block.html }
+        for block in blocks {
+            sent[block.key, default: 0] += 1
+            if sent[block.key, default: 0] > have[block.key, default: 0] { html[block.key] = block.html }
+        }
         let payload: [String: Any] = [
-            "keys": blocks.map(\.key), "lines": blocks.map(\.line),
-            "html": html, "footnoteMode": footnotes.rawValue,
+            "keys": blocks.map(\.key), "lines": blocks.map(\.line), "html": html,
+            "footnoteMode": footnotes.rawValue, "documentSaved": documentSaved,
         ]
         _ = try await webView.callAsyncJavaScript(
             "return window.mdv.apply(payload);", arguments: ["payload": payload],
             contentWorld: .page
         )
+        return blocks.map(\.key)
+    }
+
+    private func page(_ source: String, width: CGFloat = 1200,
+                      footnotes: FootnotePlacement = .endOfDocument) async throws -> WKWebView {
+        let webView = try await shell(width: width)
+        try await apply(source, to: webView, footnotes: footnotes)
         return webView
     }
 
     private func query(_ webView: WKWebView, _ js: String) async throws -> String {
         let value = try await webView.evaluateJavaScript(js)
         return (value as? String) ?? String(describing: value ?? "")
+    }
+
+    private func isTrue(_ webView: WKWebView, _ js: String) async throws -> Bool {
+        let answer = try await query(webView, js)
+        return answer == "1" || answer == "true"
     }
 
     @Test("The scheme handler serves KaTeX and highlight.js from the bundle")
@@ -281,10 +314,40 @@ struct PreviewExtensionsTests {
         #expect(try await query(webView, "document.querySelectorAll('.katex-error').length") != "0")
     }
 
+    /// SPEC 11: `pre` and `table` scroll themselves, and a display equation has
+    /// to as well — one wide matrix made the whole preview scroll sideways
+    /// (measured: scrollWidth 21702 against clientWidth 1200).
+    @Test("A wide equation scrolls itself, not the page")
+    func wideEquationDoesNotScrollThePage() async throws {
+        let row = (1...40).map { "x_{\($0)}" }.joined(separator: " & ")
+        let webView = try await page("$$\\begin{matrix} \(row) \\end{matrix}$$\n")
+        #expect(try await isTrue(webView, """
+        document.documentElement.scrollWidth <= document.documentElement.clientWidth
+        """))
+        // …and the equation is reachable, not clipped away.
+        #expect(try await isTrue(webView, """
+        document.querySelector('.math-display').scrollWidth
+          > document.querySelector('.math-display').clientWidth
+        """))
+    }
+
     @Test("Fenced code is highlighted by language")
     func codeHighlighted() async throws {
         let webView = try await page("```swift\nlet x = 1\n```\n")
         #expect(try await query(webView, "document.querySelectorAll('pre code .hljs-keyword').length") != "0")
+    }
+
+    /// The highlight.js themes ship `pre code.hljs { padding: 1em }` and their
+    /// own `.hljs` background, both of which out-specify base.css's `pre code`
+    /// rule — so the theme's panel sat inset inside `pre`'s with the padding
+    /// doubled. One layer owns the code surface.
+    @Test("A highlighted code block draws one panel, not two")
+    func codeSurfaceIsNotDoubleFramed() async throws {
+        let webView = try await page("```swift\nlet x = 1\n```\n")
+        let style = "getComputedStyle(document.querySelector('pre code.hljs'))"
+        #expect(try await query(webView, "\(style).paddingTop") == "0px")
+        #expect(try await query(webView, "\(style).paddingLeft") == "0px")
+        #expect(try await query(webView, "\(style).backgroundColor") == "rgba(0, 0, 0, 0)")
     }
 
     @Test("Callouts render as their own element with the right kind")
@@ -293,6 +356,32 @@ struct PreviewExtensionsTests {
         #expect(try await query(webView, "document.querySelectorAll('.callout.callout-warning').length") == "1")
         #expect(try await query(webView, "document.querySelector('.callout summary').textContent") == "Mind this")
     }
+
+    /// SPEC 12: the title's markup has to survive into the summary, and stay
+    /// out of the prose.
+    @Test("A callout title keeps its markup and leaves the body alone")
+    func calloutTitleMarkup() async throws {
+        let webView = try await page("> [!TIP] A *fancy* title\n> Body text.\n")
+        #expect(try await query(webView, "document.querySelector('.callout summary em').textContent") == "fancy")
+        #expect(try await query(webView, "document.querySelector('.callout summary').textContent")
+                == "A fancy title")
+        #expect(try await isTrue(webView, """
+        !document.querySelector('.callout details > p').textContent.includes('fancy')
+        """))
+    }
+
+    /// A collapsed callout has to look openable: the stylesheet removes the
+    /// default marker, so it owes the reader a replacement.
+    @Test("A collapsed callout shows that it opens")
+    func calloutHasADisclosureAffordance() async throws {
+        let webView = try await page("> [!TIP]- Hidden\n> Body.\n")
+        #expect(try await query(webView, "document.querySelector('.callout details').open") == "0")
+        let summary = "document.querySelector('.callout summary')"
+        #expect(try await query(webView, "getComputedStyle(\(summary)).cursor") == "pointer")
+        #expect(try await query(webView, "getComputedStyle(\(summary), '::before').content") != "none")
+    }
+
+    // MARK: - Footnote placement (§3.5)
 
     private static let footnoteDoc = "Text with a note.[^a]\n\nMore.\n\n[^a]: The note body.\n"
 
@@ -305,12 +394,97 @@ struct PreviewExtensionsTests {
         #expect(try await query(webView, "document.querySelectorAll('#fn-a').length") == "1")
     }
 
+    /// SPEC 3.5: the trailing separator is painted by `#footnotes:not(:empty)`,
+    /// so the host has to be genuinely empty when there is nothing to hoist.
+    /// Building the `<ol>` eagerly left a hairline rule under the last block of
+    /// a document that has no footnotes at all.
+    @Test("A document with no footnotes paints no separator")
+    func noFootnotesPaintsNoSeparator() async throws {
+        let webView = try await page("# Title\n\nOne paragraph, and no notes.\n")
+        let host = "document.getElementById('footnotes')"
+        #expect(try await query(webView, "\(host).children.length") == "0")
+        #expect(try await query(webView, "getComputedStyle(\(host)).borderTopWidth") == "0px")
+        #expect(try await query(webView, "\(host).offsetHeight") == "0")
+
+        // …and deleting the last note takes the rule with it, rather than
+        // leaving an empty list behind.
+        try await apply("A note[^a].\n\n[^a]: The body.\n", to: webView, footnotes: .endOfDocument)
+        #expect(try await query(webView, "\(host).children.length") == "1")
+        try await apply("A note.\n", to: webView, footnotes: .endOfDocument)
+        #expect(try await query(webView, "\(host).children.length") == "0")
+        #expect(try await query(webView, "getComputedStyle(\(host)).borderTopWidth") == "0px")
+    }
+
     @Test("afterBlock leaves the note where it was emitted")
     func afterBlockMode() async throws {
         let webView = try await page(Self.footnoteDoc, footnotes: .afterBlock)
         #expect(try await query(webView, "document.querySelectorAll('#content aside.footnote').length") == "1")
         #expect(try await query(webView, "document.querySelectorAll('#footnotes .footnote-list').length") == "0")
         #expect(try await query(webView, "document.querySelectorAll('#fn-a').length") == "1")
+    }
+
+    /// SPEC 3.5 and 13: a fixture of one markup-free note at top level cannot
+    /// tell a working placement from a broken one. A reference in a list item
+    /// must land *inside* the item — `li > aside.footnote`, which matched
+    /// nothing while every aside went to top-level index + 1.
+    @Test("A note referenced from a list item is placed inside the item")
+    func nestedPlacementInTheDOM() async throws {
+        let webView = try await page(
+            "- one\n- two[^a]\n- three\n\n> quoted[^b]\n\n[^a]: A body.\n[^b]: B body.\n",
+            footnotes: .afterBlock
+        )
+        #expect(try await query(webView, "document.querySelectorAll('li > aside.footnote').length") == "1")
+        #expect(try await query(
+            webView, "document.querySelector('li aside.footnote').textContent.trim()") == "A body.")
+        #expect(try await query(
+            webView, "document.querySelectorAll('blockquote > aside.footnote').length") == "1")
+        // …and the blockquote's note is its *last* child, not a sibling.
+        #expect(try await isTrue(webView, """
+        document.querySelector('blockquote').lastElementChild.matches('aside.footnote')
+        """))
+    }
+
+    /// SPEC 3.5: one anchor and one back-link per citation. A single shared
+    /// `fnref-a` is invalid HTML, and returning from the second citation lands
+    /// you at the first.
+    @Test("A note cited twice gets a back-link for each citation")
+    func twoCitationsTwoBackLinks() async throws {
+        let webView = try await page("First[^a] and second[^a].\n\n[^a]: Body.\n")
+        #expect(try await query(webView, "document.querySelectorAll('[id^=\"fnref-\"]').length") == "2")
+        #expect(try await query(webView, "document.querySelectorAll('#footnotes .footnote-back').length") == "2")
+        #expect(try await query(webView, """
+        Array.from(document.querySelectorAll('#footnotes .footnote-back'))
+             .map(a => a.getAttribute('href')).join(',')
+        """) == "#fnref-a,#fnref-a-2")
+        // Both anchors exist, so both back-links land somewhere.
+        #expect(try await isTrue(webView, "!!document.getElementById('fnref-a-2')"))
+    }
+
+    /// SPEC 3.5: hoisting is "a post-morph pass over changed blocks only".
+    /// Clearing both hosts and re-creating every copy on every apply cost
+    /// 147 ms for 200 notes on an unrelated one-word edit, and destroyed any
+    /// selection inside a hoisted note.
+    @Test("An unrelated edit rebuilds no hoisted footnote")
+    func hoistedCopiesSurviveAnUnrelatedEdit() async throws {
+        let notes = (1...12).map { "Para \($0) with a note.[^n\($0)]\n\n" }.joined()
+        let definitions = (1...12).map { "[^n\($0)]: Body \($0).\n" }.joined()
+        let webView = try await shell()
+        let keys = try await apply("Lead paragraph.\n\n" + notes + "\n" + definitions, to: webView)
+
+        _ = try await webView.evaluateJavaScript("""
+        Array.from(document.querySelectorAll('#footnotes .footnote-list li'))
+             .forEach((el, i) => el.setAttribute('data-mark', 'm' + i));
+        """)
+
+        _ = try await apply("Lead paragraph EDITED.\n\n" + notes + "\n" + definitions,
+                            to: webView, knowing: keys)
+
+        let marks = try await query(webView, """
+        Array.from(document.querySelectorAll('#footnotes .footnote-list li'))
+             .map(el => el.getAttribute('data-mark') ?? '-').join(',')
+        """)
+        #expect(marks == (0..<12).map { "m\($0)" }.joined(separator: ","),
+                "every hoisted note should have kept its node")
     }
 
     @Test("margin places notes in the margin, aligned to their reference")
@@ -321,17 +495,14 @@ struct PreviewExtensionsTests {
 
         // Presence is not placement: assert it sits to the right of the text
         // column and vertically near the reference that produced it.
-        let toTheRight = try await query(webView, """
+        #expect(try await isTrue(webView, """
         document.querySelector('.margin-note').getBoundingClientRect().left
           > document.getElementById('content').getBoundingClientRect().right - 1
-        """)
-        #expect(toTheRight == "1" || toTheRight == "true")
-
-        let alignment = try await query(webView, """
+        """))
+        #expect(try await isTrue(webView, """
         Math.abs(document.querySelector('.margin-note').getBoundingClientRect().top
                - document.getElementById('fnref-a').getBoundingClientRect().top) < 60
-        """)
-        #expect(alignment == "1" || alignment == "true")
+        """))
     }
 
     /// SPEC 3.5: the threshold is the pane's width, and a degraded mode says so
@@ -342,5 +513,255 @@ struct PreviewExtensionsTests {
         #expect(try await query(webView, "document.body.dataset.footnotes") == "afterBlock")
         #expect(try await query(webView, "document.body.dataset.footnoteDegraded") == "1")
         #expect(try await query(webView, "document.querySelectorAll('#margin-notes .margin-note').length") == "0")
+    }
+
+    /// …but the threshold has to be one a *half-window* pane reaches. At 900 px
+    /// margin mode was unreachable on a laptop, so one of §3.5's three modes
+    /// was permanently degraded.
+    @Test("margin is reachable in a half-window pane")
+    func marginReachableInAHalfWindowPane() async throws {
+        let webView = try await page(Self.footnoteDoc, width: 700, footnotes: .margin)
+        #expect(try await query(webView, "document.body.dataset.footnotes") == "margin")
+        #expect(try await query(webView, "document.querySelectorAll('#margin-notes .margin-note').length") == "1")
+        // The text column still has room to be read in.
+        #expect(try await isTrue(webView, "document.getElementById('content').clientWidth >= 300"))
+    }
+
+    // MARK: - Anchor map (§7.1)
+
+    /// SPEC 7.1 and 13: strictly increasing, on a footnote-heavy fixture, in
+    /// every mode. Each aside used to carry its definition's line — normally at
+    /// the foot of the file — so an ordinary document produced [1, 5, 3, 6].
+    @Test("The anchor array is strictly increasing in all three modes")
+    func anchorsAreMonotonic() async throws {
+        let source = """
+        # Title
+
+        Para one[^a] and more.
+
+        - item one
+        - item two[^b]
+
+        > quoted[^c]
+
+        Last paragraph.
+
+        [^a]: A body.
+        [^b]: B body.
+        [^c]: C body.
+
+        """
+        for mode in FootnotePlacement.allCases {
+            let webView = try await page(source, footnotes: mode)
+            let lines = try await webView.evaluateJavaScript(
+                "window.mdv.anchors().map(a => a.line)"
+            ) as? [Int] ?? []
+            #expect(lines.count >= 5, "\(mode.rawValue): anchors were collected")
+            #expect(zip(lines, lines.dropFirst()).allSatisfy { $0 < $1 },
+                    "\(mode.rawValue): \(lines) must be strictly increasing")
+            // The document's own blocks are all still represented.
+            #expect(lines.contains(1) && lines.contains(3) && lines.contains(10),
+                    "\(mode.rawValue): \(lines) dropped a real block")
+        }
+    }
+
+    // MARK: - Untrusted document content (§4.1)
+
+    /// The reviewer's exploit: a markdown file that runs script in the
+    /// preview's origin through an inline handler. `script-src` without
+    /// `'unsafe-inline'` is what makes it inert.
+    @Test("An inline event handler in a document does not execute")
+    func inlineHandlerDoesNotRun() async throws {
+        let webView = try await shell()
+        try await apply(
+            "Before.\n\n<img src=\"mdviewer://doc/missing.png\" onerror=\"window.__pwned = 1\">\n\nAfter.\n",
+            to: webView
+        )
+        // The load has to fail first, which is what would fire the handler.
+        for _ in 0..<50 {
+            if try await isTrue(webView, "!!document.querySelector('img.unresolved')") { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(try await query(webView, "String(window.__pwned)") == "undefined")
+        #expect(try await isTrue(webView, "!!document.querySelector('img[onerror]')"),
+                "the fixture must actually carry the handler")
+    }
+
+    /// …and the page cannot reach the network at all: `img-src` names the
+    /// custom scheme only, so a remote image is refused before a request is
+    /// ever made.
+    @Test("A remote image in a document is refused by the policy")
+    func remoteImageIsBlocked() async throws {
+        let webView = try await shell()
+        _ = try await webView.evaluateJavaScript("""
+        window.__violations = [];
+        document.addEventListener('securitypolicyviolation',
+          (e) => window.__violations.push(e.violatedDirective + ' ' + e.blockedURI));
+        0
+        """)
+        try await apply("<img src=\"https://www.google.com/favicon.ico\">\n", to: webView)
+        for _ in 0..<50 {
+            if try await isTrue(webView, "window.__violations.length > 0") { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let violations = try await query(webView, "window.__violations.join('|')")
+        #expect(violations.contains("img-src"))
+        #expect(violations.contains("google.com"))
+    }
+
+    /// SPEC 4.1: an untitled document has no directory for `mdviewer://doc/…`
+    /// to resolve against, so a relative image fails closed — with an
+    /// explanation, not a silent broken image.
+    @Test("A relative image in an unsaved document explains itself")
+    func unresolvedImageInAnUntitledDocument() async throws {
+        let webView = try await shell(documentDirectory: nil)
+        try await apply("![a picture](pic.png)\n", to: webView, documentSaved: false)
+        for _ in 0..<50 {
+            if try await isTrue(webView, "!!document.querySelector('img.unresolved')") { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(try await query(webView, "document.querySelector('img').getAttribute('src')")
+                == "mdviewer://doc/pic.png")
+        #expect(try await query(webView, "document.querySelector('img').title").contains("Save the document"))
+    }
+
+    /// SPEC 4.2/4.1: one web view serves every tab. Opening a second document
+    /// must rebind both the shell and the render — the revision counter is per
+    /// document and every freshly loaded one starts at zero, so a single shared
+    /// counter left the second tab on "Nothing to preview yet".
+    @Test("Opening a second document renders it")
+    func secondDocumentRenders() async throws {
+        let coordinator = PreviewPane.Coordinator()
+        let configuration = WKWebViewConfiguration()
+        let handler = PreviewSchemeHandler { PreviewPane.shell }
+        Self.handlers.append(handler)
+        configuration.setURLSchemeHandler(handler, forURLScheme: PreviewSchemeHandler.scheme)
+        coordinator.schemeHandler = handler
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                                configuration: configuration)
+        webView.navigationDelegate = coordinator
+
+        /// SwiftUI re-runs `updateNSView` whenever the tab's render lands; this
+        /// is that loop.
+        func settle(_ tab: TabModel, until needle: String) async throws -> Bool {
+            for _ in 0..<300 {
+                coordinator.show(tab, revision: tab.document.revision,
+                                 footnoteMode: FootnotePlacement.endOfDocument.rawValue,
+                                 in: webView)
+                try await Task.sleep(for: .milliseconds(20))
+                let text = try await query(
+                    webView, "document.getElementById('content')?.textContent ?? ''")
+                if text.contains(needle) { return true }
+            }
+            return false
+        }
+
+        let first = TabModel(document: Document(file: TextFile(text: "# First document\n")))
+        #expect(try await settle(first, until: "First document"))
+
+        // Both documents are freshly loaded, so both are at revision 0.
+        let second = TabModel(document: Document(file: TextFile(text: "# Second document\n")))
+        #expect(second.document.revision == first.document.revision)
+        #expect(try await settle(second, until: "Second document"),
+                "the second tab must render, not stay on the placeholder")
+        #expect(try await isTrue(webView, """
+        !document.getElementById('content').textContent.includes('First document')
+        """))
+        #expect(try await query(webView, "document.getElementById('placeholder').hidden") == "1")
+    }
+}
+
+/// §4.1's doc-root containment, which is the whole of what stops a document
+/// reading the disk.
+@MainActor
+@Suite("Preview asset resolution")
+struct PreviewSchemeHandlerTests {
+    private func sandbox() throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mdv-scheme-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root.resolvingSymlinksInPath()
+    }
+
+    private func handler(rootedAt directory: URL) -> PreviewSchemeHandler {
+        let handler = PreviewSchemeHandler { "" }
+        handler.documentDirectory = directory
+        return handler
+    }
+
+    private func docURL(_ path: String) throws -> URL {
+        try #require(URL(string: "\(PreviewSchemeHandler.scheme)://doc/\(path)"))
+    }
+
+    @Test("A file beside the document resolves")
+    func resolvesASibling() throws {
+        let root = try sandbox()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("pic.png")
+        try Data("x".utf8).write(to: file)
+
+        let resolved = handler(rootedAt: root).resolve(try docURL("pic.png"))
+        #expect(resolved?.resolvingSymlinksInPath() == file.resolvingSymlinksInPath())
+    }
+
+    /// `standardizedFileURL` folds `..` lexically but follows no symlink, so a
+    /// single link under the document's directory served any file on disk —
+    /// and, before the CSP, executed it.
+    @Test("A symlink out of the document's directory does not resolve")
+    func symlinkEscapeIsRefused() throws {
+        let root = try sandbox()
+        let outside = try sandbox()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        let secret = outside.appendingPathComponent("secret.txt")
+        try Data("secret".utf8).write(to: secret)
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("escape"), withDestinationURL: outside
+        )
+
+        #expect(handler(rootedAt: root).resolve(try docURL("escape/secret.txt")) == nil)
+        // …including through a link to the file itself, not just the directory.
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("direct.txt"), withDestinationURL: secret
+        )
+        #expect(handler(rootedAt: root).resolve(try docURL("direct.txt")) == nil)
+    }
+
+    /// `hasPrefix(base.path)` has no trailing separator, so `/…/notes-private`
+    /// counted as inside `/…/notes`. Containment compares path components.
+    @Test("A sibling directory whose name merely starts with the root is outside it")
+    func siblingPrefixIsRefused() throws {
+        let parent = try sandbox()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let root = parent.appendingPathComponent("notes")
+        let sibling = parent.appendingPathComponent("notes-private")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        try Data("secret".utf8).write(to: sibling.appendingPathComponent("secret.txt"))
+
+        #expect(handler(rootedAt: root).resolve(try docURL("../notes-private/secret.txt")) == nil)
+    }
+
+    /// §4.1: the response is capped, so a large image or a stalled volume
+    /// cannot become an unbounded read on the main actor's behalf.
+    @Test("A file over the response cap is refused rather than read")
+    func oversizedFileIsRefused() throws {
+        let root = try sandbox()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("big.bin")
+        try Data(repeating: 0, count: 4096).write(to: file)
+
+        #expect(PreviewSchemeHandler.read(file, limit: 4096)?.count == 4096)
+        #expect(PreviewSchemeHandler.read(file, limit: 4095) == nil)
+    }
+
+    /// §9.6: nothing to resolve against, so nothing resolves.
+    @Test("An untitled document resolves no relative path at all")
+    func untitledDocumentFailsClosed() throws {
+        let handler = PreviewSchemeHandler { "" }
+        handler.documentDirectory = nil
+        #expect(handler.resolve(try docURL("pic.png")) == nil)
     }
 }

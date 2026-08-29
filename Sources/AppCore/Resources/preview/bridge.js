@@ -139,6 +139,49 @@
     }
   }
 
+
+  // ── Anchor map (§7.1) ────────────────────────────────────────────────────
+  // The array §7.2 interpolates over. A `[data-footnote]` aside contributes
+  // nothing — neither itself nor its interior. Its body's lines are the
+  // definition's, which normally sit at the foot of the file, so counting them
+  // made the array run backwards on an ordinary document; and under
+  // `endOfDocument` and `margin` the emitted aside is hidden anyway, so it has
+  // no position to contribute at all. Nested blocks repeating their parent's
+  // line collapse to one entry, which is what makes the array *strictly*
+  // increasing rather than merely non-decreasing.
+
+  function anchors() {
+    const out = [];
+    const seen = new Set();
+    for (const el of content().querySelectorAll("[data-src-line]")) {
+      if (el.closest("[data-footnote]")) continue;
+      const line = Number(el.getAttribute("data-src-line"));
+      if (!Number.isFinite(line) || seen.has(line)) continue;
+      seen.add(line);
+      const box = el.getBoundingClientRect();
+      out.push({ line, top: box.top + window.scrollY, height: box.height });
+    }
+    return out;
+  }
+
+  // ── Unresolved images (§4.1) ─────────────────────────────────────────────
+  // `mdviewer://doc/…` fails closed for an untitled document, which has no
+  // directory to resolve against. Say so instead of leaving a silent broken
+  // image. Load errors do not bubble, so the listener captures.
+
+  let documentSaved = true;
+
+  window.addEventListener("error", (event) => {
+    const el = event.target;
+    if (!el || el.tagName !== "IMG" || el.dataset.unresolved) return;
+    el.dataset.unresolved = "1";
+    el.classList.add("unresolved");
+    const source = el.getAttribute("src") || "";
+    el.title = !documentSaved && source.startsWith("mdviewer://doc/")
+      ? "This image is relative to the document's folder. Save the document first."
+      : "Image not found: " + source;
+  }, true);
+
   // ── Footnote placement (§3.5) ────────────────────────────────────────────
   // Definitions are emitted where `afterBlock` needs them, inside their own
   // block, and the other two modes present a copy elsewhere. Copying rather
@@ -156,20 +199,114 @@
     return el;
   }
 
-  const MARGIN_MIN_WIDTH = 900;   // §3.5: measured on the pane, not the window
+  // §3.5: the threshold is the *pane's* content width, and a pane is about
+  // half the window — so the old 900 px was unreachable on a laptop and the
+  // mode was permanently degraded. This is the body padding plus a readable
+  // text column plus the note column.
+  const MARGIN_MIN_WIDTH = 660;
+
+  // What the last pass produced. Hoisting is "a post-morph pass over changed
+  // blocks only" (§3.5): a note whose aside did not change keeps its hoisted
+  // node, and any selection inside it. Rebuilding every copy on every apply
+  // cost 147 ms for 200 notes in endOfDocument and 1612 ms in margin, on a
+  // one-word edit elsewhere in the document, against §12's 250 ms for the
+  // whole update.
+  const placed = { mode: null, ids: [], refs: "", html: new Map(), copies: new Map() };
+
+  // One back-link per *reference* (§3.5). With one link for a note cited
+  // twice, returning from the second citation lands you at the first.
+  function addBackLinks(target, id) {
+    const refs = Array.from(
+      content().querySelectorAll('[data-footnote-ref="' + CSS.escape(id) + '"]')
+    );
+    // Into the last paragraph, not after it: appended as a sibling the link
+    // becomes the last child, the paragraph stays block-level, and the arrow
+    // drops onto a line of its own.
+    const tail = target.lastElementChild;
+    const anchor = tail && tail.tagName === "P" ? tail : target;
+    refs.forEach((ref, index) => {
+      const back = document.createElement("a");
+      back.className = "footnote-back";
+      back.href = "#" + ref.id;
+      back.textContent = refs.length > 1 ? "↩" + (index + 1) : "↩";
+      anchor.appendChild(back);
+    });
+  }
+
+  function listItem(id, aside) {
+    const item = document.createElement("li");
+    item.id = "fn-" + id;
+    item.dataset.footnoteCopy = id;
+    item.innerHTML = aside.innerHTML;
+    addBackLinks(item, id);
+    return item;
+  }
+
+  function marginNote(id, aside) {
+    const note = aside.cloneNode(true);
+    note.classList.add("margin-note");
+    note.id = "fn-" + id;
+    note.dataset.footnoteCopy = id;
+    return note;
+  }
+
+  // Measure everything, then write everything: one layout serves every note.
+  // Interleaving a read with each `top` write forced a layout per note —
+  // measured at 2233 ms for 400 notes, against §12's 250 ms.
+  function layoutMargin(notes) {
+    if (!notes.length) return;
+    const marginHost = host("margin-notes");
+    const hostTop = marginHost.getBoundingClientRect().top;
+    // First occurrence wins: a note aligns with the citation it was numbered
+    // by, not with whichever one the DOM happens to yield last.
+    const refTops = new Map();
+    for (const ref of content().querySelectorAll("[data-footnote-ref]")) {
+      const id = ref.getAttribute("data-footnote-ref");
+      if (!refTops.has(id)) refTops.set(id, ref.getBoundingClientRect().top - hostTop);
+    }
+    const measured = notes.map(({ id, node }) => ({
+      node,
+      want: refTops.has(id) ? refTops.get(id) : null,
+      height: node.offsetHeight,
+    }));
+
+    let floor = 0;
+    for (const note of measured) {
+      // Push later notes down rather than letting them overlap (§3.5).
+      const top = Math.max(note.want === null ? floor : note.want, floor);
+      note.node.style.top = top + "px";
+      floor = top + note.height + 12;
+    }
+  }
+
+  // Brings `container`'s children into `wanted` order, moving only the nodes
+  // that are actually out of place.
+  function reconcile(container, wanted) {
+    let cursor = container.firstElementChild;
+    for (const node of wanted) {
+      if (node === cursor) cursor = cursor.nextElementSibling;
+      else container.insertBefore(node, cursor);
+    }
+    while (cursor) {
+      const next = cursor.nextElementSibling;
+      cursor.remove();
+      cursor = next;
+    }
+  }
 
   function placeFootnotes(mode) {
     const root = content();
-    const section = host("footnotes");
-    const margin = host("margin-notes");
-    section.replaceChildren();
-    margin.replaceChildren();
-
     const asides = Array.from(root.querySelectorAll("aside.footnote"));
-    for (const aside of asides) aside.removeAttribute("id");
+    const ids = asides.map((aside) => aside.getAttribute("data-footnote"));
+    const html = new Map();
+    for (const aside of asides) html.set(aside.getAttribute("data-footnote"), aside.innerHTML);
+    // A second citation of an unchanged note changes its back-links without
+    // changing its body, so the reference sequence is part of the signature.
+    const refs = Array.from(root.querySelectorAll("[data-footnote-ref]"))
+      .map((ref) => ref.id).join(" ");
 
     // §3.5 measures the PANE, not the text column: #content is capped by
-    // --measure, so testing it would degrade at every width and margin mode
+    // --measure, so testing that would degrade at every width and margin mode
     // would never appear.
     const paneWidth = document.documentElement.clientWidth;
     const degraded = mode === "margin" && paneWidth < MARGIN_MIN_WIDTH;
@@ -177,62 +314,103 @@
     document.body.dataset.footnotes = effective;
     document.body.dataset.footnoteDegraded = degraded ? "1" : "";
 
-    if (effective === "afterBlock" || asides.length === 0) {
-      for (const aside of asides) aside.id = "fn-" + aside.dataset.footnote;
+    // Only the copy actually on screen may own `fn-…`; two elements sharing
+    // it would break the reference link.
+    if (effective === "afterBlock") {
+      for (const aside of asides) aside.id = "fn-" + aside.getAttribute("data-footnote");
+    } else {
+      for (const aside of asides) aside.removeAttribute("id");
+    }
+
+    const unchanged =
+      placed.mode === effective &&
+      placed.refs === refs &&
+      placed.ids.length === ids.length &&
+      ids.every((id, index) => placed.ids[index] === id && placed.html.get(id) === html.get(id));
+
+    if (unchanged) {
+      // Nothing to rebuild. Margin mode still re-measures: an edit anywhere
+      // above a reference moves it, and the notes follow.
+      if (effective === "margin") {
+        layoutMargin(
+          ids.map((id) => ({ id, node: placed.copies.get(id) })).filter((note) => note.node)
+        );
+      }
       return [];
     }
 
-    const copies = [];
-    if (effective === "endOfDocument") {
-      const list = document.createElement("ol");
-      list.className = "footnote-list";
-      for (const aside of asides) {
-        const id = aside.dataset.footnote;
-        const item = document.createElement("li");
-        item.id = "fn-" + id;
-        item.innerHTML = aside.innerHTML;
-        const back = document.createElement("a");
-        back.className = "footnote-back";
-        back.href = "#fnref-" + id;
-        back.textContent = "↩";
-        // Into the last paragraph, not after it: appended as a sibling the
-        // link becomes the last child, the paragraph stays block-level, and
-        // the arrow drops onto a line of its own.
-        const tail = item.lastElementChild;
-        if (tail && tail.tagName === "P") tail.appendChild(back);
-        else item.appendChild(back);
-        list.appendChild(item);
-        copies.push(item);
-      }
-      section.appendChild(list);
-    } else {
-      let floor = 0;
-      for (const aside of asides) {
-        const id = aside.dataset.footnote;
-        const note = aside.cloneNode(true);
-        note.classList.add("margin-note");
-        note.id = "fn-" + id;
-        margin.appendChild(note);
-        copies.push(note);
-
-        const reference = root.querySelector('[id="fnref-' + CSS.escape(id) + '"]');
-        const top = reference
-          ? reference.getBoundingClientRect().top + window.scrollY - margin.getBoundingClientRect().top - window.scrollY
-          : floor;
-        // Push later notes down rather than letting them overlap (§3.5).
-        const placed = Math.max(top, floor);
-        note.style.top = placed + "px";
-        floor = placed + note.offsetHeight + 12;
-      }
+    const section = host("footnotes");
+    const marginHost = host("margin-notes");
+    if (placed.mode !== effective) {
+      section.replaceChildren();
+      marginHost.replaceChildren();
+      placed.copies.clear();
     }
-    return copies;
+
+    const fresh = [];
+    // Rebuild only the ids whose aside — or whose citations — actually changed.
+    function copy(id, aside, build) {
+      let node = placed.copies.get(id);
+      const stale = !node || !node.isConnected
+        || placed.html.get(id) !== html.get(id) || placed.refs !== refs;
+      if (!stale) return node;
+      node = build(id, aside);
+      placed.copies.set(id, node);
+      fresh.push(node);
+      return node;
+    }
+
+    if (effective === "afterBlock") {
+      // The emitted position is the final one; nothing is hoisted.
+      section.replaceChildren();
+      marginHost.replaceChildren();
+      placed.copies.clear();
+    } else if (effective === "endOfDocument") {
+      marginHost.replaceChildren();
+      if (!asides.length) {
+        // The list itself has to go, not just its items. §3.5's separator is
+        // painted by `#footnotes:not(:empty)`, and an empty `<ol>` left behind
+        // is enough to keep the host non-empty — a hairline rule under the
+        // last block of a document that has no footnotes at all.
+        section.replaceChildren();
+      } else {
+        let list = section.querySelector("ol.footnote-list");
+        if (!list) {
+          list = document.createElement("ol");
+          list.className = "footnote-list";
+          section.replaceChildren(list);
+        }
+        reconcile(list, asides.map(
+          (aside) => copy(aside.getAttribute("data-footnote"), aside, listItem)
+        ));
+      }
+    } else {
+      section.replaceChildren();
+      const notes = asides.map((aside) => {
+        const id = aside.getAttribute("data-footnote");
+        return { id, node: copy(id, aside, marginNote) };
+      });
+      reconcile(marginHost, notes.map((note) => note.node));
+      layoutMargin(notes);
+    }
+
+    for (const id of Array.from(placed.copies.keys())) {
+      if (!html.has(id)) placed.copies.delete(id);
+    }
+    placed.mode = effective;
+    placed.ids = ids;
+    placed.refs = refs;
+    placed.html = html;
+    return fresh;
   }
 
   window.mdv = {
+    anchors,
     apply(payload) {
       const keys = payload.keys || [];
       const lines = payload.lines || [];
       const html = payload.html || {};
+      documentSaved = payload.documentSaved !== false;
       const anchor = topAnchor();
       const result = morph(keys, lines, html);
       typeset(result.inserted);
@@ -242,9 +420,9 @@
       restore(anchor);
       const placeholder = document.getElementById("placeholder");
       if (placeholder) placeholder.hidden = keys.length > 0;
-      // `inserted` is for M2: KaTeX and highlight.js run over those nodes only.
-      // `missing` means the sender's idea of the DOM was stale and it should
-      // resend in full.
+      // `inserted` is for KaTeX and highlight.js, which run over those nodes
+      // only. `missing` means the sender's idea of the DOM was stale and it
+      // should resend in full.
       return { inserted: result.inserted.length, missing: result.missing };
     },
   };

@@ -54,6 +54,14 @@ pre {
   margin: 0 0 1.2em;
 }
 pre code { background: none; padding: 0; font-size: 1em; }
+/* One layer owns the code surface. highlight.js's themes ship their own
+   `pre code.hljs { padding: 1em }` and `.hljs { background: ... }`, both of
+   which out-specify the rule above and are loaded before it — so the theme's
+   panel sat inset inside `pre`'s with the padding doubled. Checked in both
+   appearances: light put #fff inside a lighter grey (subtle), dark put #0d1117
+   inside a lighter --sunken (stark). Colours stay the theme's; the surface is
+   ours. */
+pre code.hljs { background: none; padding: 0; }
 
 blockquote {
   margin: 0 0 1em;
@@ -69,9 +77,34 @@ th { font-weight: 600; background: var(--sunken); }
 hr { border: none; border-top: 1px solid var(--rule); margin: 2em 0; }
 
 img { max-width: 100%; height: auto; }
+/* §4.1: an image the custom scheme could not resolve — most often a relative
+   one in a document that has never been saved. The bridge sets the class and a
+   title explaining which. */
+img.unresolved {
+  min-width: 8rem;
+  min-height: 3rem;
+  padding: 0.6em 0.8em;
+  border: 1px dashed color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 6px;
+  background: var(--sunken);
+  font-size: 0.85em;
+  font-style: italic;
+  color: color-mix(in srgb, currentColor 60%, transparent);
+}
 
 .math-inline, .math-display { font-family: var(--mono-font); }
 .math-display { display: block; margin: 1em 0; text-align: center; }
+/* `pre` and `table` already scroll themselves; a wide display equation must
+   too, or one `\begin{matrix}` makes the whole preview scroll sideways
+   (measured: scrollWidth 21702 against clientWidth 1200). The scroll container
+   clips vertically as well, so it keeps a little room for the tall parts of an
+   equation. */
+.math-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25em 0;
+}
 .wikilink.broken { color: #c2410c; text-decoration: underline dotted; }
 .footnote-ref a { text-decoration: none; }
 .raw-html { display: contents; }
@@ -103,11 +136,29 @@ img { max-width: 100%; height: auto; }
 .callout summary {
   font-weight: 600;
   color: var(--accent);
-  cursor: default;
+  cursor: pointer;
   list-style: none;
   margin-bottom: 0.4em;
 }
 .callout summary::-webkit-details-marker { display: none; }
+/* The default marker is suppressed for a triangle that matches the accent —
+   but something has to say the callout opens, or a collapsed one looks like a
+   heading that does nothing. */
+.callout summary::before {
+  content: "";
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin-right: 0.5em;
+  vertical-align: 0.05em;
+  border: 0.32em solid transparent;
+  border-left-color: currentColor;
+  transition: transform 120ms ease;
+}
+.callout details[open] > summary::before { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) {
+  .callout summary::before { transition: none; }
+}
 .callout details:not([open]) summary { margin-bottom: 0; }
 .callout > details > *:last-child { margin-bottom: 0; }
 
@@ -138,15 +189,18 @@ body[data-footnotes="margin"] #content aside.footnote { display: none; }
 .footnote-list li > *:last-child { margin-bottom: 0; }
 .footnote-back { margin-left: 0.4em; text-decoration: none; }
 
-#margin-notes { position: absolute; top: 0; right: 0; width: 15rem; }
+/* Sized against the bridge's MARGIN_MIN_WIDTH: the note column plus the body
+   padding has to leave a readable text column in a pane that is half a laptop
+   window, not half a desk display (§3.5). */
+#margin-notes { position: absolute; top: 0; right: 0; width: 13rem; }
 .margin-note {
   position: absolute;
-  right: 1.5rem;
-  width: 13.5rem;
+  right: 1.25rem;
+  width: 11.75rem;
   border-left: 2px solid var(--rule);
   font-size: 0.82em;
 }
-body[data-footnotes="margin"] { padding-right: 17rem; position: relative; }
+body[data-footnotes="margin"] { padding-right: 14.5rem; position: relative; }
 
 /* Margin mode degrades below a pane width; say so rather than look broken. */
 body[data-footnote-degraded="1"] #content::after {

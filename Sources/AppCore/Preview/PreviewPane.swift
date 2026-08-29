@@ -1,11 +1,12 @@
 import SwiftUI
 import WebKit
 
-/// The rendered pane (§4). The page shell is loaded once; every subsequent
-/// update is a keyed morph of top-level blocks applied over the JS bridge, not
-/// a reload — so an edit in one block leaves every other block's DOM node,
-/// selection and find state untouched (§4.2).
+/// The rendered pane (§4). The page shell is loaded once per document; every
+/// subsequent update is a keyed morph of top-level blocks applied over the JS
+/// bridge, not a reload — so an edit in one block leaves every other block's
+/// DOM node, selection and find state untouched (§4.2).
 struct PreviewPane: NSViewRepresentable {
+    @Environment(Workspace.self) private var workspace
     let tab: TabModel
     let revision: Int
     @AppStorage(FootnotePlacement.defaultsKey) private var footnotePlacement = FootnotePlacement.endOfDocument
@@ -16,7 +17,7 @@ struct PreviewPane: NSViewRepresentable {
         // The handler must be registered on the configuration before the web
         // view exists, so the shell itself is served over the scheme rather
         // than injected — that is what lets KaTeX's stylesheet resolve its own
-        // relative font URLs (§4.1).
+        // relative font URLs, and what lets §4.1's CSP arrive as a header.
         let configuration = WKWebViewConfiguration()
         let handler = PreviewSchemeHandler { Self.shell }
         handler.documentDirectory = tab.document.url?.deletingLastPathComponent()
@@ -28,41 +29,85 @@ struct PreviewPane: NSViewRepresentable {
         // Public API. A KVC write to `drawsBackground` would raise
         // NSUnknownKeyException the day the private property is renamed.
         webView.underPageBackgroundColor = .textBackgroundColor
-        context.coordinator.webView = webView
-        webView.load(URLRequest(url: PreviewSchemeHandler.shellURL))
-        tab.scheduleRender(debounce: .zero)
+        context.coordinator.show(tab, revision: revision,
+                                 footnoteMode: footnotePlacement.rawValue, in: webView)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        context.coordinator.webView = webView
-        // Save As re-points the document, so the doc root can change under us.
-        context.coordinator.schemeHandler?.documentDirectory =
-            tab.document.url?.deletingLastPathComponent()
-        if context.coordinator.footnoteMode != footnotePlacement.rawValue {
-            context.coordinator.footnoteMode = footnotePlacement.rawValue
-            context.coordinator.apply(tab.rendered?.blocks ?? [], force: true)
+        context.coordinator.openFiles = { [workspace] urls in
+            DocumentActions.open(urls, in: workspace)
         }
-        // A new revision means the text changed; re-run the debounced pipeline.
-        // The result arrives observably and brings us back here to apply it.
-        if context.coordinator.noteRevision(revision) {
-            tab.scheduleRender()
-        }
-        context.coordinator.apply(tab.rendered?.blocks ?? [])
+        context.coordinator.show(tab, revision: revision,
+                                 footnoteMode: footnotePlacement.rawValue, in: webView)
     }
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         weak var webView: WKWebView?
         var schemeHandler: PreviewSchemeHandler?
+        var openFiles: (([URL]) -> Void)?
+        private(set) weak var tab: TabModel?
         private var isReady = false
         private var pending: [RenderedBlock]?
         private var lastKeys: [String] = []
         private var lastLines: [Int] = []
         private var lastRevision: Int?
 
+        /// §4.1: a relative image in an unsaved document has no directory to
+        /// resolve against, so the bridge explains that rather than leaving a
+        /// silent broken image.
+        var documentIsSaved = true
+
+        /// The whole of `updateNSView`'s work, on the coordinator rather than
+        /// the representable so §13 can drive a tab switch without a SwiftUI
+        /// `Context` — the one regression a model-level tab test cannot catch.
+        func show(_ tab: TabModel, revision: Int, footnoteMode: String, in webView: WKWebView) {
+            self.webView = webView
+            // Save As re-points the document, so the doc root can change under us.
+            schemeHandler?.documentDirectory = tab.document.url?.deletingLastPathComponent()
+            documentIsSaved = tab.document.url != nil
+
+            if self.tab !== tab {
+                // One web view serves every tab (§4.2 keeps it alive across the
+                // switch), so nothing about the outgoing document may survive
+                // into the incoming one: the shell is reloaded, which drops any
+                // script the previous document managed to run, and everything
+                // the coordinator believes about the page is reset.
+                //
+                // The revision counter is *per document* and every freshly
+                // loaded one starts at zero, so one shared counter mistook the
+                // new tab's revision for one already scheduled: no render was
+                // ever requested and the pane stayed on "Nothing to preview
+                // yet" (§4.2).
+                adopt(tab, revision: revision)
+                webView.load(URLRequest(url: PreviewSchemeHandler.shellURL))
+                tab.scheduleRender(debounce: .zero)
+            } else if noteRevision(revision) {
+                // A new revision means the text changed; re-run the debounced
+                // pipeline. The result arrives observably and brings us back
+                // here to apply it.
+                tab.scheduleRender()
+            }
+
+            if self.footnoteMode != footnoteMode {
+                self.footnoteMode = footnoteMode
+                apply(tab.rendered?.blocks ?? [], force: true)
+            }
+            apply(tab.rendered?.blocks ?? [])
+        }
+
+        private func adopt(_ tab: TabModel, revision: Int) {
+            self.tab = tab
+            lastRevision = revision
+            isReady = false
+            pending = nil
+            lastKeys = []
+            lastLines = []
+        }
+
         /// True when this is a revision we have not scheduled a render for.
-        func noteRevision(_ revision: Int) -> Bool {
+        private func noteRevision(_ revision: Int) -> Bool {
             guard lastRevision != revision else { return false }
             lastRevision = revision
             return true
@@ -107,6 +152,7 @@ struct PreviewPane: NSViewRepresentable {
             let payload: [String: Any] = [
                 "keys": keys, "lines": lines, "html": html,
                 "footnoteMode": footnoteMode,
+                "documentSaved": documentIsSaved,
             ]
             webView?.callAsyncJavaScript(
                 "return window.mdv.apply(payload);",
@@ -129,6 +175,10 @@ struct PreviewPane: NSViewRepresentable {
 
         /// Only the shell may load. Everything else is routed rather than
         /// navigated, so a link cannot replace the document (§4.4).
+        ///
+        /// `mdviewer://` is *not* blanket-allowed: §3.4 rewrites a relative
+        /// link to `mdviewer://doc/…`, and letting that navigate would throw
+        /// the rendered document away and leave the app with no way back.
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
@@ -137,19 +187,32 @@ struct PreviewPane: NSViewRepresentable {
             guard let url = navigationAction.request.url else {
                 decisionHandler(.allow); return
             }
-            if url.scheme == "about" || url.scheme == PreviewSchemeHandler.scheme {
+            // The shell itself, and in-page fragments of it — which is also the
+            // footnote back-link mechanism (§4.4).
+            let shell = PreviewSchemeHandler.shellURL
+            if url.scheme == "about"
+                || (url.scheme == shell.scheme && url.host == shell.host && url.path == shell.path) {
                 decisionHandler(.allow)
-            } else {
-                decisionHandler(.cancel)
-                if url.scheme == "http" || url.scheme == "https" { NSWorkspace.shared.open(url) }
+                return
+            }
+            decisionHandler(.cancel)
+            switch url.scheme {
+            case "http", "https", "mailto":
+                NSWorkspace.shared.open(url)
+            case PreviewSchemeHandler.scheme:
+                // A document-relative link. Open the file it names as a tab
+                // (§9.5) rather than navigating the preview onto it.
+                if let file = schemeHandler?.resolve(url) { openFiles?([file]) }
+            default:
+                break
             }
         }
     }
 
-    /// Loaded once. CSS and the bridge are inlined from the bundle; §4.1's
-    /// custom scheme handler arrives with M2, when images and KaTeX need it.
-    /// Static: every asset is fetched over `mdviewer://app/…` rather than
-    /// inlined, so ~600 KB of KaTeX does not cross the bridge on each load.
+    /// Loaded once per document. Every asset is fetched over `mdviewer://app/…`
+    /// rather than inlined, so ~600 KB of KaTeX does not cross the bridge on
+    /// each load. The Content-Security-Policy arrives as a response header
+    /// (§4.1), not from here.
     static let shell = """
     <!doctype html><html><head><meta charset="utf-8">
     <link rel="stylesheet" href="katex/katex.min.css">

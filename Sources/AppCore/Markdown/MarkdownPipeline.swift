@@ -34,50 +34,239 @@ public enum MarkdownPipeline {
         )
     }
 
+    // MARK: - Footnote placement (§3.5)
+
+    /// One step from a top-level block down towards the reference that a note
+    /// belongs to. `afterBlock` needs the whole path, not just the top-level
+    /// index: §3.5 puts the aside at the end of the containing `<li>` or
+    /// `<blockquote>`, and the other two modes hoist *from* that position.
+    private enum BlockStep: Equatable {
+        case child(Int)                 // into a blockquote, callout or aside
+        case item(Int, block: Int)      // into one block of one list item
+    }
+
+    /// The first reference to one note, and where in the tree it sits.
+    private struct Reference {
+        let id: String
+        let top: Int                    // index of the enclosing top-level block
+        let path: [BlockStep]           // from that block down to the referring one
+        let lines: LineSpan             // the referring block's own span
+    }
+
     /// §3.1 step 2 parses each definition body as its own sub-document; §3.3
-    /// rebases every line in it by the definition's origin line, so the anchor
-    /// array §7.1 builds stays monotonic. The aside is emitted at its
-    /// `afterBlock` position — directly after the block holding the first
-    /// reference — which is where M2's other two placement modes hoist from.
+    /// rebases every line in it by the definition's origin line. The aside is
+    /// then inserted at its `afterBlock` position — the end of the list item,
+    /// blockquote or note holding the first reference, or immediately after the
+    /// top-level block when nothing encloses it — which is where M2's other two
+    /// placement modes hoist from.
     private nonisolated static func withFootnotes(
         _ blocks: [Block],
         lowering: Lowering,
         pre: PreprocessResult,
         warnings: inout [String]
     ) -> [Block] {
-        guard !lowering.footnotePositions.isEmpty else { return blocks }
+        guard !lowering.footnoteNumbers.isEmpty else { return blocks }
 
         var numbers = lowering.footnoteNumbers
+        var occurrences = lowering.footnoteOccurrences
         var bodies: [String: [Block]] = [:]
-        for definition in pre.footnoteDefinitions where numbers[definition.id] != nil {
-            let sub = Preprocessor.run(definition.body)
-            let subDocument = Markdown.Document(parsing: sub.text, options: .disableSmartOpts)
-            var subLowering = Lowering(
-                sub,
-                definitions: pre.footnoteDefinitions,
-                lineOffset: definition.originLine - 1,
-                footnoteNumbers: numbers
-            )
-            bodies[definition.id] = subLowering.lower(subDocument)
-            numbers = subLowering.footnoteNumbers
-            warnings += subLowering.warnings
+
+        // Lowering a body can turn up a note nobody had referenced yet, so the
+        // pass repeats until it discovers nothing new (§3.3). A body that
+        // refers to itself terminates on the `bodies[id] == nil` guard.
+        var discovered = true
+        while discovered {
+            discovered = false
+            for definition in pre.footnoteDefinitions
+            where numbers[definition.id] != nil && bodies[definition.id] == nil {
+                let sub = Preprocessor.run(definition.body)
+                let subDocument = Markdown.Document(parsing: sub.text, options: .disableSmartOpts)
+                var subLowering = Lowering(
+                    sub,
+                    definitions: pre.footnoteDefinitions,
+                    lineOffset: definition.originLine - 1,
+                    footnoteNumbers: numbers,
+                    footnoteOccurrences: occurrences
+                )
+                bodies[definition.id] = subLowering.lower(subDocument)
+                numbers = subLowering.footnoteNumbers
+                occurrences = subLowering.footnoteOccurrences
+                warnings += subLowering.warnings
+                discovered = true
+            }
         }
 
+        // Positions are read off the finished tree rather than recorded while
+        // lowering: a callout restructures the blocks it was built from, so an
+        // index noted on the way down would point at the wrong child.
         var out = blocks
-        // Back to front, so an index computed against the original array stays
-        // valid; two notes in one block keep their reference order.
-        for (index, id) in lowering.footnotePositions.reversed() {
-            guard let body = bodies[id],
-                  let definition = pre.footnoteDefinitions.first(where: { $0.id == id })
-            else { continue }
-            let end = body.last?.lines.end ?? definition.originLine
-            out.insert(
-                .footnoteDefinition(
-                    id: id, blocks: body, lines: LineSpan(definition.originLine, end)
-                ),
-                at: min(index + 1, out.count)
-            )
+        var placed = Set<String>()
+        for _ in 0...pre.footnoteDefinitions.count {
+            let pending = firstReferences(in: out).filter { !placed.contains($0.id) }
+            guard !pending.isEmpty else { break }
+            var asides: [Int: [(path: ArraySlice<BlockStep>, aside: Block)]] = [:]
+            for reference in pending {
+                guard let body = bodies[reference.id] else { continue }
+                placed.insert(reference.id)
+                // §3.4: the aside's own anchor is where it *sits*, not where it
+                // was defined — an aside carrying a definition line from the
+                // foot of the file made the anchor array run backwards. The
+                // definition's real line survives on `data-footnote-line`.
+                let aside = Block.footnoteDefinition(
+                    id: reference.id, blocks: body, lines: reference.lines
+                )
+                asides[reference.top, default: []].append((reference.path[...], aside))
+            }
+            guard !asides.isEmpty else { break }
+
+            var next: [Block] = []
+            next.reserveCapacity(out.count + asides.count)
+            for (index, block) in out.enumerated() {
+                let (rebuilt, trailing) = inject(block, asides[index] ?? [])
+                next.append(rebuilt)
+                next += trailing            // after the top-level block (§3.5)
+            }
+            out = next
         }
         return out
+    }
+
+    /// Every note's first reference, in document order.
+    private nonisolated static func firstReferences(in blocks: [Block]) -> [Reference] {
+        var found: [Reference] = []
+        var seen = Set<String>()
+        for (index, block) in blocks.enumerated() {
+            scan(block, top: index, path: [], into: &found, seen: &seen)
+        }
+        return found
+    }
+
+    private nonisolated static func scan(
+        _ block: Block, top: Int, path: [BlockStep],
+        into found: inout [Reference], seen: inout Set<String>
+    ) {
+        func note(_ inlines: [Inline], lines: LineSpan) {
+            for id in footnoteIDs(in: inlines) where !seen.contains(id) {
+                seen.insert(id)
+                found.append(Reference(id: id, top: top, path: path, lines: lines))
+            }
+        }
+        func descend(_ children: [Block]) {
+            for (index, child) in children.enumerated() {
+                scan(child, top: top, path: path + [.child(index)], into: &found, seen: &seen)
+            }
+        }
+
+        switch block {
+        case .heading(_, let inlines, let lines), .paragraph(let inlines, let lines):
+            note(inlines, lines: lines)
+        case .table(_, let head, let rows, let lines):
+            // §3.5: an aside cannot sit between `<tr>`s, so a reference
+            // anywhere in a table places after the whole table — the path stops
+            // here.
+            note(head.flatMap { $0 }, lines: lines)
+            for row in rows { note(row.flatMap { $0 }, lines: lines) }
+        case .blockQuote(let blocks, _), .footnoteDefinition(_, let blocks, _):
+            descend(blocks)
+        case .callout(_, let title, _, let blocks, let lines):
+            if let title { note(title, lines: lines) }
+            descend(blocks)
+        case .list(_, _, _, let items, _):
+            for (itemIndex, item) in items.enumerated() {
+                for (blockIndex, child) in item.blocks.enumerated() {
+                    scan(child, top: top, path: path + [.item(itemIndex, block: blockIndex)],
+                         into: &found, seen: &seen)
+                }
+            }
+        case .codeBlock, .mathDisplay, .thematicBreak, .htmlBlock:
+            break
+        }
+    }
+
+    private nonisolated static func footnoteIDs(in inlines: [Inline]) -> [String] {
+        inlines.flatMap { inline -> [String] in
+            switch inline {
+            case .footnoteReference(let id, _, _): [id]
+            case .emphasis(let c), .strong(let c), .strikethrough(let c): footnoteIDs(in: c)
+            case .link(_, _, let c), .image(_, _, let c): footnoteIDs(in: c)
+            default: []
+            }
+        }
+    }
+
+    private typealias Placement = (path: ArraySlice<BlockStep>, aside: Block)
+
+    /// Puts each aside inside the deepest container that can hold one, and
+    /// hands back the ones no container claimed for the caller to place after
+    /// this block (§3.5).
+    private nonisolated static func inject(_ block: Block, _ items: [Placement]) -> (Block, [Block]) {
+        guard !items.isEmpty else { return (block, []) }
+        let unclaimed = items.filter { $0.path.isEmpty }.map(\.aside)
+        let descending = items.filter { !$0.path.isEmpty }
+
+        switch block {
+        case .blockQuote(let blocks, let lines):
+            let (rebuilt, trailing) = injectChildren(blocks, descending)
+            // At the end of the `<blockquote>` (§3.5).
+            return (.blockQuote(blocks: rebuilt + trailing, lines: lines), unclaimed)
+
+        case .callout(let kind, let title, let collapsed, let blocks, let lines):
+            // A callout is a blockquote, so a reference in its title belongs
+            // inside it too rather than after the whole thing (§3.5).
+            let (rebuilt, trailing) = injectChildren(blocks, descending)
+            return (.callout(kind: kind, title: title, collapsed: collapsed,
+                             blocks: rebuilt + trailing + unclaimed, lines: lines), [])
+
+        case .footnoteDefinition(let id, let blocks, let lines):
+            let (rebuilt, trailing) = injectChildren(blocks, descending)
+            return (.footnoteDefinition(id: id, blocks: rebuilt + trailing, lines: lines), unclaimed)
+
+        case .list(let ordered, let start, let tight, let items, let lines):
+            var listItems = items
+            var grouped: [Int: [Placement]] = [:]
+            var stray: [Block] = []
+            for item in descending {
+                guard case .item(let index, let child) = item.path.first, index < listItems.count
+                else { stray.append(item.aside); continue }
+                let rest: [BlockStep] = [.child(child)] + item.path.dropFirst()
+                grouped[index, default: []].append((rest[...], item.aside))
+            }
+            for index in grouped.keys.sorted() {
+                let item = listItems[index]
+                let (rebuilt, trailing) = injectChildren(item.blocks, grouped[index] ?? [])
+                // At the end of the containing `<li>`: a bare `<aside>` between
+                // two `<li>`s is not valid inside a list (§3.5).
+                listItems[index] = ListItem(checkbox: item.checkbox, blocks: rebuilt + trailing)
+            }
+            return (.list(ordered: ordered, start: start, tight: tight,
+                          items: listItems, lines: lines), unclaimed + stray)
+
+        default:
+            // A leaf: nothing below it can hold an aside.
+            return (block, unclaimed + descending.map(\.aside))
+        }
+    }
+
+    /// Distributes `items` — each keyed by a `.child` step — into `blocks`,
+    /// returning whatever bubbled back up out of them.
+    private nonisolated static func injectChildren(
+        _ blocks: [Block], _ items: [Placement]
+    ) -> ([Block], [Block]) {
+        var out = blocks
+        var grouped: [Int: [Placement]] = [:]
+        var bubbled: [Block] = []
+        for item in items {
+            guard case .child(let index) = item.path.first, index < out.count
+            else { bubbled.append(item.aside); continue }
+            grouped[index, default: []].append((item.path.dropFirst(), item.aside))
+        }
+        // Ascending, so asides bubbling out of several children keep their
+        // document order.
+        for index in grouped.keys.sorted() {
+            let (rebuilt, up) = inject(out[index], grouped[index] ?? [])
+            out[index] = rebuilt
+            bubbled += up
+        }
+        return (out, bubbled)
     }
 }

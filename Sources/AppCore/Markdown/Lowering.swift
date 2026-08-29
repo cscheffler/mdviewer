@@ -21,17 +21,18 @@ struct Lowering {
 
     private var spanIndex = 0
     private(set) var footnoteNumbers: [String: Int] = [:]
+    /// How many references each note has had so far. §3.5 gives every
+    /// occurrence its own `fnref-…` id and its own back-link, so the count has
+    /// to be threaded through the footnote bodies' own sub-lowerings too.
+    private(set) var footnoteOccurrences: [String: Int] = [:]
     private(set) var warnings: [String] = []
-    /// `(index of the top-level block holding the first reference, id)` — the
-    /// `afterBlock` position every footnote is emitted at (§3.5).
-    private(set) var footnotePositions: [(block: Int, id: String)] = []
-    private var topLevelIndex = 0
 
     init(
         _ preprocessed: PreprocessResult,
         definitions: [FootnoteDefinition]? = nil,
         lineOffset: Int = 0,
-        footnoteNumbers: [String: Int] = [:]
+        footnoteNumbers: [String: Int] = [:],
+        footnoteOccurrences: [String: Int] = [:]
     ) {
         // A span with an empty interior leaves no filler run to pair with.
         self.spans = preprocessed.inlineSpans.filter { !$0.interior.isEmpty }
@@ -42,12 +43,12 @@ struct Lowering {
         self.blankLines = preprocessed.blankLines
         self.lineOffset = lineOffset
         self.footnoteNumbers = footnoteNumbers
+        self.footnoteOccurrences = footnoteOccurrences
     }
 
     mutating func lower(_ document: Markdown.Document) -> [Block] {
         var blocks: [Block] = []
         for child in document.children {
-            topLevelIndex = blocks.count
             if let block = lowerBlock(child) { blocks.append(block) }
         }
         return blocks
@@ -205,18 +206,34 @@ struct Lowering {
               let marker = CalloutMarker(leading)
         else { return nil }
 
+        // The title is everything up to the first soft break — the whole of the
+        // marker's own line, markup included. Taking only the leading `.text`
+        // truncated `[!TIP] A *fancy* title` to "A" and quietly relocated the
+        // rest into the body.
         var remaining = Array(inlines.dropFirst())
-        // Whatever followed the marker on its own line is the title; the rest
-        // of the paragraph stays as the callout's first block.
-        if case .softBreak? = remaining.first { remaining.removeFirst() }
+        var title: [Inline] = marker.trailing.isEmpty ? [] : [.text(marker.trailing)]
+        if let brk = remaining.firstIndex(where: { if case .softBreak = $0 { true } else { false } }) {
+            title += remaining[..<brk]
+            remaining = Array(remaining[(brk + 1)...])
+        } else {
+            title += remaining
+            remaining = []
+        }
+        if case .text(let tail)? = title.last {
+            let trimmed = String(tail.reversed().drop { $0 == " " || $0 == "\t" }.reversed())
+            title[title.count - 1] = .text(trimmed)
+            if trimmed.isEmpty { title.removeLast() }
+        }
 
         var body = Array(blocks.dropFirst())
         if !remaining.isEmpty {
-            body.insert(.paragraph(inlines: remaining, lines: paragraphLines), at: 0)
+            // The title consumed the paragraph's first line.
+            let rest = LineSpan(min(paragraphLines.start + 1, paragraphLines.end), paragraphLines.end)
+            body.insert(.paragraph(inlines: remaining, lines: rest), at: 0)
         }
         return .callout(
             kind: marker.kind,
-            title: marker.trailing.isEmpty ? nil : marker.trailing,
+            title: title.isEmpty ? nil : title,
             collapsed: marker.collapsed,
             blocks: body,
             lines: lines
@@ -313,12 +330,13 @@ struct Lowering {
                 warnings.append("Footnote [^\(id)] has no definition.")
                 return .text("[^\(id)]")
             }
-            // Numbering is by order of first appearance (§3.3).
-            if let number = footnoteNumbers[id] { return .footnoteReference(id: id, number: number) }
-            let number = footnoteNumbers.count + 1
+            // Numbering is by order of first appearance (§3.3); occurrences
+            // are counted separately so each reference gets its own anchor.
+            let number = footnoteNumbers[id] ?? (footnoteNumbers.count + 1)
             footnoteNumbers[id] = number
-            footnotePositions.append((block: topLevelIndex, id: id))
-            return .footnoteReference(id: id, number: number)
+            let occurrence = (footnoteOccurrences[id] ?? 0) + 1
+            footnoteOccurrences[id] = occurrence
+            return .footnoteReference(id: id, number: number, occurrence: occurrence)
         }
     }
 
@@ -377,6 +395,8 @@ private struct CalloutMarker {
         case "+": collapsed = false; rest = rest.dropFirst()
         default: collapsed = nil
         }
-        trailing = rest.trimmingCharacters(in: .whitespaces)
+        // Leading whitespace only: the trailing space belongs to the title,
+        // which may continue into an emphasis or code node after this one.
+        trailing = String(rest.drop { $0 == " " || $0 == "\t" })
     }
 }

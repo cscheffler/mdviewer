@@ -78,6 +78,30 @@ struct EditorTests {
         #expect(first.text == "abcde")
     }
 
+    /// SPEC 2.4: one editor serves every tab, so a rebind has to be visible.
+    /// Re-parenting the layout manager changes what the view *reads* but
+    /// invalidates nothing it has already drawn — no content-change
+    /// notification is posted — so the pane went on showing the previous tab's
+    /// text. The frame height is the observable proxy: without the forced
+    /// viewport layout it stayed at the outgoing document's.
+    @Test("Rebinding lays the new document out instead of keeping the old one drawn")
+    func rebindingRelaysOut() {
+        let short = Document(file: TextFile(text: "one line"))
+        let long = Document(
+            file: TextFile(text: (1...400).map { "line \($0)" }.joined(separator: "\n"))
+        )
+        let editor = Editor(document: short)
+        editor.scrollView.frame = NSRect(x: 0, y: 0, width: 500, height: 400)
+        editor.textView.layoutSubtreeIfNeeded()
+        let before = editor.textView.frame.height
+
+        editor.bind(to: long, selection: NSRange(location: 0, length: 0))
+        editor.textView.layoutSubtreeIfNeeded()
+
+        #expect(editor.textView.frame.height > before * 2,
+                "400 lines must lay out, not the one line that was there before")
+    }
+
     /// SPEC 2.4: undo belongs to the document. Shared with the window, ⌘Z in
     /// one tab reverts another tab's edit invisibly.
     @Test("Undo is per document, not per window")
@@ -98,6 +122,44 @@ struct EditorTests {
         first.undoManager.undo()
         #expect(first.text == "first")
         #expect(second.text == "second")
+    }
+
+    /// SPEC 5 / 11: `TextFile` decodes to a plain `String`, so the storage
+    /// arrives with no attributes at all — and text carrying no
+    /// `.foregroundColor` draws black, which measured 1.26:1 against the dark
+    /// appearance's `textBackgroundColor`. The base attributes are the
+    /// editor's, stamped on per bind because one editor serves every tab.
+    @Test("Every character carries the base attributes, bound or typed")
+    func baseAttributesReachEveryDocument() {
+        let first = Document(file: TextFile(text: "already here"))
+        let editor = Editor(document: first)
+
+        var covered = 0
+        first.storage.enumerateAttribute(
+            .foregroundColor, in: NSRange(location: 0, length: first.storage.length)
+        ) { value, range, _ in
+            #expect(value as? NSColor == NSColor.textColor)
+            covered += range.length
+        }
+        #expect(covered == first.storage.length, "no character may be left uncoloured")
+
+        // A colour set on the view alone would reach only whichever document
+        // happened to be bound at the time (§2.4).
+        let second = Document(file: TextFile(text: "second document"))
+        editor.bind(to: second, selection: NSRange(location: 0, length: 0))
+        #expect(second.storage.attribute(.foregroundColor, at: 0, effectiveRange: nil)
+                as? NSColor == NSColor.textColor)
+
+        // …and so does a character typed after the rebind.
+        editor.textView.setSelectedRange(NSRange(location: second.storage.length, length: 0))
+        type("!", into: editor.textView)
+        #expect(second.storage.attribute(.foregroundColor,
+                                         at: second.storage.length - 1,
+                                         effectiveRange: nil) as? NSColor == NSColor.textColor)
+
+        // Stamping attributes is not an edit: it must not dirty the document.
+        #expect(!first.isDirty)
+        #expect(first.revision == 0)
     }
 
     /// SPEC 5 / 13: a paste from a rich-text source leaves only characters —

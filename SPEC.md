@@ -357,14 +357,27 @@ A recursive walker emitting an HTML string.
 
 - Every **block** element carries `data-src-line` (1-indexed start) and
   `data-src-end`. This is the scroll-sync anchor set, and the export keeps it.
-  Footnote-body blocks carry rebased lines (§3.3), so the anchor array stays
-  monotonic; the containing `<aside>` itself is marked `data-footnote` and
-  §7.1's collector skips its interior, contributing one anchor rather than
-  several.
+- **A footnote aside is not an anchor.** It is marked `data-footnote`, and
+  §7.1's collector skips it *and* its interior — not merely the interior. The
+  aside is emitted beside its reference but its body's lines are the
+  definition's, which normally sit at the foot of the file, so counting it made
+  the anchor array run backwards on an ordinary document; and under
+  `endOfDocument` and `margin` the emitted aside is hidden, so it has no
+  position to contribute at all. The aside's own `data-src-line` /
+  `data-src-end` are therefore the *referring* block's, so the document's
+  attribute sequence never goes backwards either, and the definition's real
+  line is carried separately as `data-footnote-line` for §7.2's reverse mapping
+  and the export. Footnote-body blocks keep their rebased lines (§3.3).
 - Code blocks emit `<pre><code class="language-x">` for highlight.js.
 - Maths emits `<span class="math-inline">` / `<div class="math-display">`
   holding the raw TeX; KaTeX renders it in the web view.
-- Images resolve relative to the document's directory via the custom scheme.
+- **Images and links resolve against the document's directory** over §4.1's
+  custom scheme: a destination with no scheme and no leading `/` is rewritten
+  to `mdviewer://doc/…` while rendering. Left alone it would resolve against
+  the shell's own origin, so `![](pic.png)` would ask the app bundle for
+  `pic.png` and 404. An absolute path or a `file://` URL becomes
+  `mdviewer://file/…`; a fragment is left alone, and so is anything else with a
+  scheme.
 - Wiki-links emit `<a class="wikilink" data-target="…">`, plus
   `class="wikilink broken"` when the vault index has no match.
 - **Front matter** renders per the `frontMatterDisplay` setting (§8.3):
@@ -397,11 +410,24 @@ trailing section.
 | `margin` | JS moves each `<aside>` into the right margin, aligned to its reference, pushing later notes down to resolve collisions. |
 
 **Where `afterBlock` places a nested reference.** An `<aside>` cannot sit
-between `<tr>`s or usefully inside a `<td>`. The rule: insert after the nearest
-ancestor block that is a direct child of the body — except inside a list item
-or blockquote, where it goes after the containing `<li>` or at the end of the
+between `<tr>`s or usefully inside a `<td>` — nor between two `<li>`s, which is
+not valid content for a list. The rule: insert after the nearest ancestor block
+that is a direct child of the body — except inside a list item or blockquote,
+where it goes at the end of the containing `<li>` or at the end of the
 `<blockquote>`. A reference anywhere in a table places after the whole
-`<table>`.
+`<table>`. A callout counts as a blockquote, including a reference in its own
+title.
+
+The position is therefore a **path** — the top-level block index plus the
+chain of list items and blockquotes enclosing the reference — not a single
+index, and it is read off the *finished* render tree rather than recorded while
+lowering: a callout restructures the blocks it was built from, so an index
+noted on the way down points at the wrong child. This matters beyond
+`afterBlock`, because it is the position the other two modes hoist *from*.
+
+**A note referenced only from another note's body** is discovered by lowering
+that body, so both the body lowering and the placement pass iterate to a fixed
+point. A note that refers to itself terminates on the first pass.
 
 **Hoisting runs after the morph, not before it.** §4.2 diffs freshly emitted
 HTML — in which asides are still at their `afterBlock` positions — against the
@@ -411,10 +437,40 @@ block set **excludes** hoisted asides and the footnotes section, hoisting is a
 post-morph pass over changed blocks only, and any change to the *sequence* of
 references (which renumbers) promotes the update to the structural path.
 
+"Changed blocks only" is literal: hoisted copies are **keyed by footnote id**,
+an unchanged note keeps its existing node — and any selection inside it — and
+only ids whose aside or whose citations changed are rebuilt. When neither the
+mode nor any note changed, the pass does nothing at all. Rebuilding every copy
+on every apply cost 147 ms for 200 notes in `endOfDocument` and 1612 ms in
+`margin` on a one-word edit elsewhere in the document, against §12's 250 ms for
+the whole update. In `margin` mode the reads are batched: every reference
+position and note height is measured, *then* every `top` is written, so one
+layout serves the whole set rather than one per note (400 notes: 2233 ms
+before).
+
+**The trailing section is emptied, not just cleared of items.** Its separator
+rule is painted by `#footnotes:not(:empty)`, so an empty `<ol
+class="footnote-list">` left behind after the last note is deleted — or built
+eagerly for a document that never had one — is enough to keep the host
+non-empty and draw a hairline under the last block of a document with no
+footnotes at all.
+
+**A note cited twice gets one anchor and one back-link per citation.** The
+first reference keeps the bare `fnref-<id>`; later ones are `fnref-<id>-2` and
+so on, and each is marked `data-footnote-ref="<id>"`. Two elements sharing one
+id is invalid HTML — it would reach §10's export — and with a single back-link
+returning from the second citation lands you at the first. `margin` mode aligns
+a note with the **first** citation, the one it was numbered by.
+
 **The `margin` threshold measures the preview pane's content width, not the
 window's**, since the preview is roughly half the window in the default split.
-Below the threshold the mode degrades to `afterBlock` and the pane shows a
-quiet indicator saying so — otherwise the setting simply looks broken. The
+The threshold is **660 px**: the body padding, a readable text column and the
+note column with its gutter. It has to be a width a *half-window* pane actually
+reaches — on a laptop a maximised window leaves the preview well under 900 px,
+which would degrade the mode permanently and make one of the three settings
+unreachable in practice. Below the threshold the mode degrades to `afterBlock`
+and the pane shows a quiet indicator saying so — otherwise the setting simply
+looks broken. The
 export (§10) renders at a stated fixed width and emits margin-positioning JS
 that re-measures on load and on resize in the reader's browser, so an exported
 document degrades responsively instead of freezing at export-time geometry.
@@ -463,14 +519,41 @@ A `WKURLSchemeHandler` registered for `mdviewer://` serves:
 
 - `mdviewer://app/…` → files from the bundle (KaTeX, highlight.js, CSS)
 - `mdviewer://doc/…` → files relative to the current document's directory
+- `mdviewer://file/…` → an absolute path the document named itself
 
 This avoids temp files, resolves images anywhere on disk (the app is
 unsandboxed), and sidesteps `file://` origin restrictions.
 
+**A `doc` path must not escape the document's directory.** Both the root and
+the candidate are put through `resolvingSymlinksInPath()` *before* they are
+compared, and compared by path component: `standardizedFileURL` folds `..`
+lexically but follows no link, so one symlink under the document's directory
+would otherwise serve any file on disk, and a raw string prefix puts
+`/…/notes-private` inside `/…/notes`. The `file` host carries no such check —
+the author wrote that path out, and it is not a relative reference escaping
+upward.
+
+Assets are read **off the main actor** and capped at 64 MB. A synchronous read
+on the main actor blocks the UI for as long as the volume takes to answer,
+which for a network mount is unbounded; a stop can arrive while the read is in
+flight, so the task is re-checked for liveness before it is replied to.
+
 For an **untitled document** (§9.6) there is no directory to resolve against.
-`mdviewer://doc/…` then fails closed: relative images render as a broken-image
-placeholder with a tooltip explaining that the document must be saved first.
-Absolute paths and `file://` URLs still resolve.
+`mdviewer://doc/…` then fails closed: relative images render as a placeholder
+with a tooltip explaining that the document must be saved first. Absolute paths
+and `file://` URLs — which §3.4 rewrites to the `file` host — still resolve.
+
+**The shell is served with a Content-Security-Policy header.** A markdown file
+is untrusted input and §3.3 preserves its raw HTML, so a document can put any
+element it likes into the DOM; and one web view serves every tab, so script a
+document manages to run would outlive a tab switch while the doc root re-points
+at the next document. The policy is `default-src 'none'` with `script-src`
+naming the app host and **no `'unsafe-inline'`** — which is what makes an
+`<img onerror=…>` inert — `connect-src 'none'`, `img-src mdviewer: data:`, and
+`style-src` keeping `'unsafe-inline'` because KaTeX positions every glyph with
+a `style` attribute. It arrives as a header rather than a `<meta>` tag, which
+is honoured only once the parser reaches it. The shell is also **reloaded on a
+tab switch**, so nothing one document ran survives into the next.
 
 ### 4.2 Update strategy
 
@@ -534,13 +617,17 @@ gives them their own budget.
 
 A `WKWebView` navigates in place by default, so without a policy a single click
 on an external link replaces the rendered document and the app has no way back.
-A `WKNavigationDelegate` therefore allows **only** `mdviewer://` requests and
-in-page fragments. Everything else is cancelled and routed:
+A `WKNavigationDelegate` therefore allows **only the shell document itself and
+in-page fragments of it**. `mdviewer://` is not blanket-allowed: §3.4 rewrites
+a relative link to `mdviewer://doc/…`, and letting that navigate would throw
+the rendered document away just as surely as an external one. Everything else
+is cancelled and routed:
 
 | Target | Behaviour |
 |---|---|
 | `http(s)://…` | opened in the default browser via `NSWorkspace.open`; the preview never navigates |
 | `#fragment` | scrolls within the preview; also the footnote back-link mechanism |
+| `mdviewer://doc/…` | the file it names opens as a tab per §9.5, including deduplication |
 | Wiki-link, resolved | opens that file as a tab per §9.5, including deduplication |
 | Wiki-link, unresolved | offers to create the file at the vault-relative path, then opens it |
 | `mailto:` and other schemes | handed to `NSWorkspace.open` |
@@ -561,7 +648,20 @@ Word or a browser would carry that source's fonts, sizes and colours straight
 into the buffer — visibly breaking the brief's "no font size changes on the
 right". The view sets `isRichText = false`, `importsGraphics = false` and
 `allowsImageEditing = false`, and every paste is a plain-text paste. The only
-attributes in the text storage are the ones the highlighter puts there.
+attributes in the text storage are the base attributes below and the ones the
+highlighter puts there.
+
+**The base attributes are the editor's, not the file's.** A decoded file is a
+plain `String`, so its storage arrives with no attributes at all — and text
+carrying no `.foregroundColor` is drawn in black, which against
+`textBackgroundColor` on a dark appearance measured 1.26:1 against WCAG's 4.5:1
+(§11). One editor serves every tab (§2.4), so a colour set once on the *view*
+reaches only whichever document happened to be bound at the time: the base font
+and `NSColor.textColor` are stamped onto the storage on every bind instead.
+They are semantic colours, so they re-resolve when the appearance changes with
+no redraw hook in the path, and being attribute-only edits they neither bump
+`revision` nor dirty the document. §5.1's tokenizer layers its per-construct
+attributes over these, so it never has to name a colour for "no token here".
 
 **Find is enabled** (`usesFindBar = true`), which brings ⌘F, ⌘G and ⌘E for
 free. This is navigation, not formatting — the brief excluded formatting
@@ -837,10 +937,11 @@ new context, so the second pass proposes nothing.
 ### 7.1 Anchor map
 
 **Preview side.** JavaScript collects `[data-src-line]` elements into a sorted
-array of `(line, offsetTop, height)`, skipping the interior of any
-`[data-footnote]` aside — a footnote body contributes one anchor at its
-definition line, not one per block (§3.4). The array must be strictly
-monotonic; §13 asserts it on a footnote-heavy fixture.
+array of `(line, offsetTop, height)`, skipping any `[data-footnote]` aside
+entirely — the aside itself as well as its interior (§3.4). Nested blocks that
+repeat their parent's line collapse to one entry. The array must be strictly
+monotonic; §13 asserts it on a footnote-heavy fixture, in every placement
+mode.
 
 The map is not built once "after each render" — several things move content
 *without* a render, and each one silently invalidates it:
@@ -1433,8 +1534,25 @@ definition, a line shaped like front matter, and a `$…$` span must all render
 verbatim; nothing is extracted from inside a fence.
 
 **Anchor monotonicity.** On a footnote-heavy fixture, assert the collected
-anchor array is strictly increasing — the property footnote-body rebasing
-(§3.3) exists to preserve.
+anchor array is strictly increasing, in all three placement modes — the
+property footnote-body rebasing (§3.3) and the aside-skipping rule (§3.4)
+exist to preserve.
+
+**Footnotes and callouts, by behaviour rather than by existence.** A fixture of
+one markup-free note at top level cannot tell a working placement from a broken
+one. Assert instead the properties §3.3 and §3.5 actually name: a note
+referenced from a list item satisfies `li > aside.footnote` and one from a
+blockquote sits last inside the `<blockquote>`; a callout titled
+`A *fancy* title` keeps "fancy title" in the `<summary>` and out of the body; a
+note cited twice yields one element per `[id^=fnref-]` and one back-link per
+citation; and an edit elsewhere in the document rebuilds no hoisted copy.
+
+**Preview containment and script.** Assert both doc-root bypasses are closed —
+a symlink under the document's directory pointing outside it, and a sibling
+directory whose path merely starts with the root's. Assert an inline event
+handler in a document does not execute, and that a second document opened in a
+new tab renders: a model-level tab test cannot catch a pane that fails to
+rebind.
 
 **Morph identity.** Insert a line at the top of a 200-block fixture and assert
 no block below it is replaced, only its `data-src-line` attribute updated.

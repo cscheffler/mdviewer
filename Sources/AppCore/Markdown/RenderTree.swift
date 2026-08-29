@@ -29,7 +29,7 @@ public indirect enum Block: Sendable, Equatable {
     case list(ordered: Bool, start: Int, tight: Bool, items: [ListItem], lines: LineSpan)
     case table(alignments: [ColumnAlignment], head: [[Inline]], rows: [[[Inline]]], lines: LineSpan)
     case blockQuote(blocks: [Block], lines: LineSpan)
-    case callout(kind: CalloutKind, title: String?, collapsed: Bool?, blocks: [Block], lines: LineSpan)
+    case callout(kind: CalloutKind, title: [Inline]?, collapsed: Bool?, blocks: [Block], lines: LineSpan)
     case mathDisplay(tex: String, lines: LineSpan)
     case footnoteDefinition(id: String, blocks: [Block], lines: LineSpan)
     case thematicBreak(lines: LineSpan)
@@ -71,7 +71,11 @@ public indirect enum Inline: Sendable, Equatable {
     case link(destination: String, title: String?, label: [Inline])
     case image(source: String, title: String?, alt: [Inline])
     case wikiLink(target: String, label: String?, resolved: Bool)
-    case footnoteReference(id: String, number: Int)
+    /// `occurrence` numbers the references to one note from 1, so each gets
+    /// its own `fnref-…` id and its own back-link (§3.5). Two references
+    /// sharing one id is invalid HTML, and the back-link from the second one
+    /// jumps to the first.
+    case footnoteReference(id: String, number: Int, occurrence: Int)
     case mathInline(tex: String)
     case inlineHTML(String)
     case softBreak

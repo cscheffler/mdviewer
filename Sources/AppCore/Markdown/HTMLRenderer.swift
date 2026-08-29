@@ -13,14 +13,19 @@ struct HTMLRenderer {
         }
     }
 
-    /// Hashes the fragment with every source-line attribute elided.
+    /// Hashes the fragment with every source-line attribute elided — including
+    /// an aside's `data-footnote-line`, which moves whenever a line is inserted
+    /// above the definitions and would otherwise re-key every footnote.
     ///
     /// Hashing the raw HTML would fold the line number into the key, so
     /// pressing Return would re-key every block below the caret — the whole
     /// document re-typeset the morph exists to prevent (§4.2). Lines are
     /// patched onto surviving nodes as a cheap attribute write instead.
     static func contentKey(_ html: String) -> String {
-        let markers = [Array(" data-src-line=\"".utf8), Array(" data-src-end=\"".utf8)]
+        let markers = [
+            Array(" data-src-line=\"".utf8), Array(" data-src-end=\"".utf8),
+            Array(" data-footnote-line=\"".utf8),
+        ]
         let bytes = Array(html.utf8)
         var kept: [UInt8] = []
         kept.reserveCapacity(bytes.count)
@@ -50,6 +55,57 @@ struct HTMLRenderer {
             value &*= 0x0000_0100_0000_01B3
         }
         return String(value, radix: 36)
+    }
+
+    // MARK: - Destinations
+
+    /// §3.4: images and links resolve relative to the *document's* directory,
+    /// which the preview reaches over §4.1's custom scheme. Left alone they
+    /// resolve against the shell's own origin instead, so `![](pic.png)` asks
+    /// for `mdviewer://app/pic.png` and 404s inside the app bundle.
+    ///
+    /// Only scheme-less, non-absolute destinations are rewritten. An absolute
+    /// path goes to the `file` host, which §4.1 serves without the doc-root
+    /// containment check — the author wrote the path out, so it is not a
+    /// relative reference escaping upward.
+    static func assetURL(_ destination: String) -> String {
+        let trimmed = destination.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return destination }
+        // A fragment is in-page: the footnote back-link mechanism (§4.4).
+        if trimmed.hasPrefix("#") { return destination }
+        // Protocol-relative; leave it to be blocked by the CSP rather than
+        // silently turned into a document-relative path.
+        if trimmed.hasPrefix("//") { return destination }
+        if trimmed.hasPrefix("/") { return "\(PreviewSchemeHandler.scheme)://file" + encoded(trimmed) }
+        if let scheme = scheme(of: trimmed) {
+            guard scheme == "file" else { return destination }
+            let path = URL(string: trimmed)?.path ?? String(trimmed.dropFirst("file://".count))
+            return "\(PreviewSchemeHandler.scheme)://file" + encoded(path)
+        }
+        return "\(PreviewSchemeHandler.scheme)://doc/" + encoded(trimmed)
+    }
+
+    /// `scheme:` per RFC 3986, which is also what tells `C:\x` (not a scheme)
+    /// from `mailto:x`.
+    private static func scheme(of destination: String) -> String? {
+        guard let colon = destination.firstIndex(of: ":") else { return nil }
+        let candidate = destination[destination.startIndex..<colon]
+        guard let first = candidate.first, first.isLetter else { return nil }
+        let allowed = candidate.allSatisfy { $0.isLetter || $0.isNumber || "+-.".contains($0) }
+        return allowed ? candidate.lowercased() : nil
+    }
+
+    /// Spaces are the one thing markdown authors routinely leave unencoded in a
+    /// destination; everything else is passed through so existing escapes are
+    /// not double-encoded.
+    private static func encoded(_ path: String) -> String {
+        path.replacingOccurrences(of: " ", with: "%20")
+    }
+
+    /// §3.5: the first reference keeps the bare `fnref-<id>`, so an existing
+    /// link to it still lands; later ones are numbered.
+    static func referenceID(_ id: String, _ occurrence: Int) -> String {
+        occurrence <= 1 ? "fnref-\(id)" : "fnref-\(id)-\(occurrence)"
     }
 
     // MARK: - Blocks
@@ -101,10 +157,13 @@ struct HTMLRenderer {
 
         case .callout(let kind, let title, let collapsed, let blocks, _):
             let openAttr = collapsed == true ? "" : " open"
-            let heading = title ?? kind.rawValue.capitalized
+            // The title is a run of inlines, not a string: `[!TIP] A *fancy*
+            // title` must keep its emphasis in the summary rather than have
+            // everything past the first markup demoted into the body (§3.3).
+            let heading = title.map { render($0) } ?? escape(kind.rawValue.capitalized)
             return """
             <div class="callout callout-\(kind.rawValue)"\(line)>\
-            <details\(openAttr)><summary>\(escape(heading))</summary>\
+            <details\(openAttr)><summary>\(heading)</summary>\
             \(blocks.map(fragment).joined())</details></div>
             """
 
@@ -116,8 +175,14 @@ struct HTMLRenderer {
             // section, or in the margin, and only the copy actually on screen
             // may own `fn-…` — two elements sharing it would break the
             // reference link. The bridge assigns it after placement.
+            //
+            // `data-src-line` is where the aside *sits* — beside its reference —
+            // so the anchor sequence never runs backwards; the definition's own
+            // line is kept separately for §7.2's reverse mapping and the export
+            // (§3.4).
+            let origin = blocks.first.map { " data-footnote-line=\"\($0.lines.start)\"" } ?? ""
             return """
-            <aside class="footnote" data-footnote="\(escape(id))"\(line)>\
+            <aside class="footnote" data-footnote="\(escape(id))"\(origin)\(line)>\
             \(blocks.map(fragment).joined())</aside>
             """
 
@@ -170,13 +235,16 @@ struct HTMLRenderer {
         case .strikethrough(let c):    "<del>\(render(c))</del>"
         case .code(let s):             "<code>\(escape(s))</code>"
         case .link(let destination, let title, let label):
-            "<a href=\"\(escape(destination))\"\(title.map { " title=\"\(escape($0))\"" } ?? "")>\(render(label))</a>"
+            "<a href=\"\(escape(Self.assetURL(destination)))\"\(title.map { " title=\"\(escape($0))\"" } ?? "")>\(render(label))</a>"
         case .image(let source, let title, let alt):
-            "<img src=\"\(escape(source))\" alt=\"\(escape(plainText(alt)))\"\(title.map { " title=\"\(escape($0))\"" } ?? "")>"
+            "<img src=\"\(escape(Self.assetURL(source)))\" alt=\"\(escape(plainText(alt)))\"\(title.map { " title=\"\(escape($0))\"" } ?? "")>"
         case .wikiLink(let target, let label, let resolved):
             "<a class=\"wikilink\(resolved ? "" : " broken")\" data-target=\"\(escape(target))\">\(escape(label ?? target))</a>"
-        case .footnoteReference(let id, let number):
-            "<sup class=\"footnote-ref\"><a href=\"#fn-\(escape(id))\" id=\"fnref-\(escape(id))\">\(number)</a></sup>"
+        case .footnoteReference(let id, let number, let occurrence):
+            // One id per *occurrence* (§3.5): two references sharing `fnref-a`
+            // is invalid HTML, and the back-link from the second one lands on
+            // the first.
+            "<sup class=\"footnote-ref\"><a href=\"#fn-\(escape(id))\" id=\"\(escape(Self.referenceID(id, occurrence)))\" data-footnote-ref=\"\(escape(id))\">\(number)</a></sup>"
         case .mathInline(let tex):     "<span class=\"math-inline\">\(escape(tex))</span>"
         case .inlineHTML(let raw):     raw
         case .softBreak:               "\n"
@@ -191,7 +259,7 @@ struct HTMLRenderer {
             case .emphasis(let c), .strong(let c), .strikethrough(let c): plainText(c)
             case .link(_, _, let c), .image(_, _, let c): plainText(c)
             case .wikiLink(let target, let label, _): label ?? target
-            case .footnoteReference(_, let n): String(n)
+            case .footnoteReference(_, let n, _): String(n)
             case .softBreak: " "
             case .lineBreak: " "
             case .inlineHTML: ""

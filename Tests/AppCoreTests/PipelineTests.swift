@@ -21,7 +21,7 @@ struct PipelineTests {
                 case .image(let d, _, let c): total + inString(d) + inInlines(c)
                 case .wikiLink(let target, let label, _):
                     total + inString(target) + inString(label ?? "")
-                case .footnoteReference(let id, _): total + inString(id)
+                case .footnoteReference(let id, _, _): total + inString(id)
                 case .softBreak, .lineBreak: total
                 }
             }
@@ -37,9 +37,10 @@ struct PipelineTests {
             case .table(_, let head, let rows, _):
                 total + head.reduce(0) { $0 + inInlines($1) }
                       + rows.reduce(0) { sum, row in sum + row.reduce(0) { $0 + inInlines($1) } }
-            case .blockQuote(let blocks, _), .callout(_, _, _, let blocks, _),
-                 .footnoteDefinition(_, let blocks, _):
+            case .blockQuote(let blocks, _), .footnoteDefinition(_, let blocks, _):
                 total + fillerCount(blocks)
+            case .callout(_, let title, _, let blocks, _):
+                total + inInlines(title ?? []) + fillerCount(blocks)
             case .thematicBreak: total
             }
         }
@@ -132,6 +133,30 @@ struct PipelineTests {
         #expect(!out.contains("<blockquote"))
     }
 
+    /// SPEC 3.3: the title is everything up to the first soft break. Taking
+    /// only the leading `.text` truncated it at the first markup and quietly
+    /// relocated the rest into the prose.
+    @Test("A callout title keeps its markup instead of being cut at the first span")
+    func calloutTitleKeepsMarkup() {
+        let out = html("> [!TIP] A *fancy* title\n> Body text.\n")
+        #expect(out.contains("<summary>A <em>fancy</em> title</summary>"))
+
+        // …and none of it was demoted into the body.
+        let summaryEnd = out.range(of: "</summary>")!.upperBound
+        let body = String(out[summaryEnd...])
+        #expect(!body.contains("fancy"))
+        #expect(!body.contains("title"))
+        #expect(body.contains("Body text."))
+    }
+
+    /// A trailing space before the markup belongs to the title; trimming it
+    /// glued "A" onto the emphasis.
+    @Test("A callout title that is only markup still renders")
+    func calloutTitleAllMarkup() {
+        #expect(html("> [!NOTE] `code`\n> Body.\n").contains("<summary><code>code</code></summary>"))
+        #expect(html("> [!NOTE] plain\n> Body.\n").contains("<summary>plain</summary>"))
+    }
+
     @Test("An untitled callout falls back to its kind as the heading")
     func calloutUntitled() {
         let out = html("> [!warning]\n> Careful.\n")
@@ -205,7 +230,7 @@ struct PipelineTests {
     @Test("A footnote definition renders as an aside after the referring block")
     func footnoteDefinitions() {
         let out = html("Ref[^a]\n\nAfter.\n\n[^a]: The **body** text.\n")
-        #expect(out.contains("<a href=\"#fn-a\" id=\"fnref-a\">1</a>"))
+        #expect(out.contains("<a href=\"#fn-a\" id=\"fnref-a\" data-footnote-ref=\"a\">1</a>"))
         // The aside carries no `id`: §3.5 shows the definition inline, in a
         // trailing section, or in the margin, and only the copy on screen may
         // own `fn-a`. The bridge assigns it after placement.
@@ -292,6 +317,124 @@ struct PipelineTests {
         #expect(out.contains("[[y"))
         #expect(!out.contains("math-inline"))
         #expect(!out.contains("wikilink"))
+    }
+
+    // MARK: - Footnote placement (§3.5)
+
+    /// SPEC 3.5: an aside cannot sit between two `<li>`s, so a reference in a
+    /// list item places at the end of that item. Every aside used to be
+    /// inserted at top-level index + 1, which put it after the whole list —
+    /// `li aside.footnote` matched nothing.
+    @Test("A note referenced from a list item is placed inside that item")
+    func footnoteInListItem() {
+        let out = html("- one\n- two[^a]\n- three\n\n[^a]: Body.\n")
+        let item = try! #require(out.range(of: "two"))
+        let aside = try! #require(out.range(of: "<aside"))
+        let closeItem = try! #require(out.range(of: "</li>", range: aside.upperBound..<out.endIndex))
+        #expect(aside.lowerBound > item.lowerBound)
+        // Inside the item: the next `</li>` closes it, and the list closes
+        // after that.
+        #expect(out.range(of: "</ul>")!.lowerBound > closeItem.lowerBound)
+        #expect(!out.contains("</ul><aside"))
+    }
+
+    /// SPEC 3.5: at the *end* of the blockquote, not after it.
+    @Test("A note referenced from a blockquote is placed at the end of it")
+    func footnoteInBlockQuote() {
+        let out = html("> quoted[^a]\n\nAfter.\n\n[^a]: Body.\n")
+        let aside = try! #require(out.range(of: "<aside"))
+        #expect(out.range(of: "</blockquote>")!.lowerBound > aside.lowerBound)
+    }
+
+    /// …and the same for a callout, which is a blockquote (§3.3).
+    @Test("A note referenced from a callout is placed inside the callout")
+    func footnoteInCallout() {
+        let out = html("> [!NOTE] Title\n> quoted[^a]\n\n[^a]: Body.\n")
+        let aside = try! #require(out.range(of: "<aside"))
+        #expect(out.range(of: "</details>")!.lowerBound > aside.lowerBound)
+    }
+
+    /// SPEC 3.5: an `<aside>` cannot sit between `<tr>`s, so a table is the one
+    /// container a reference escapes from entirely.
+    @Test("A note referenced from a table is placed after the whole table")
+    func footnoteInTable() {
+        let out = html("| a | b |\n|---|---|\n| x[^a] | y |\n\n[^a]: Body.\n")
+        #expect(out.contains("</table><aside"))
+    }
+
+    /// SPEC 3.5: two citations, two anchors, two back-links. One shared
+    /// `fnref-a` is invalid HTML and sends the reader to the wrong place.
+    @Test("A note cited twice gets one anchor per citation")
+    func footnoteCitedTwice() {
+        let out = html("First[^a] and second[^a].\n\n[^a]: Body.\n")
+        #expect(out.contains("id=\"fnref-a\" data-footnote-ref=\"a\""))
+        #expect(out.contains("id=\"fnref-a-2\" data-footnote-ref=\"a\""))
+        // Both citations carry the same number, and only one aside is emitted.
+        #expect(out.components(separatedBy: "class=\"footnote-ref\"").count == 3)
+        #expect(out.components(separatedBy: "<aside").count == 2)
+    }
+
+    /// SPEC 3.3: a note first referenced only inside another note's body still
+    /// needs an aside; the sub-lowering's positions used to be discarded, so it
+    /// got a number and a live link that pointed at nothing.
+    @Test("A note referenced only from another note's body still gets an aside")
+    func nestedFootnote() {
+        let out = html("Ref[^a]\n\n[^a]: Outer, see [^b].\n[^b]: Inner body.\n")
+        #expect(out.contains("data-footnote=\"a\""))
+        #expect(out.contains("data-footnote=\"b\""))
+        #expect(out.contains("Inner body."))
+        // The inner note lands inside the note that cites it.
+        let inner = try! #require(out.range(of: "data-footnote=\"b\""))
+        #expect(out.range(of: "</aside></aside>")!.lowerBound > inner.lowerBound)
+    }
+
+    /// A body that cites itself must not loop the fixed-point pass.
+    @Test("A self-referencing note terminates")
+    func selfReferencingFootnote() {
+        let out = html("Ref[^a]\n\n[^a]: See [^a] again.\n")
+        #expect(out.components(separatedBy: "<aside").count == 2)
+    }
+
+    /// SPEC 3.4/7.1 and SPEC 13: the anchor sequence must never run backwards.
+    /// Each aside used to carry its *definition's* line, which normally sits at
+    /// the foot of the file, so an ordinary two-note document produced
+    /// [1, 5, 3, 6].
+    @Test("Block lines never run backwards on a footnote-heavy document")
+    func anchorMonotonicity() {
+        let result = MarkdownPipeline.render(
+            "Para one[^a]\n\nPara two[^b]\n\n[^a]: A body\n[^b]: B body\n"
+        )
+        let lines = result.blocks.map(\.line)
+        #expect(lines == [1, 1, 3, 3])
+        #expect(zip(lines, lines.dropFirst()).allSatisfy { $0 <= $1 })
+
+        // The definition's real line is kept, just not as the anchor (§3.4).
+        #expect(result.html.contains("data-footnote-line=\"5\""))
+        #expect(result.html.contains("data-footnote-line=\"6\""))
+    }
+
+    // MARK: - Destinations (§3.4/§4.1)
+
+    /// SPEC 3.4: nothing produced a `mdviewer://doc` URL, so `![](pic.png)`
+    /// resolved against the shell's origin and 404'd inside the app bundle.
+    @Test("Relative images and links resolve against the document's directory")
+    func relativeDestinations() {
+        let out = html("![alt](pic.png)\n\n[text](notes/other.md)\n")
+        #expect(out.contains("src=\"mdviewer://doc/pic.png\""))
+        #expect(out.contains("href=\"mdviewer://doc/notes/other.md\""))
+    }
+
+    @Test("Absolute, schemed and in-page destinations are left to resolve themselves")
+    func otherDestinations() {
+        #expect(html("[x](https://example.com/a)\n").contains("href=\"https://example.com/a\""))
+        #expect(html("[x](mailto:a@b.c)\n").contains("href=\"mailto:a@b.c\""))
+        #expect(html("[x](#anchor)\n").contains("href=\"#anchor\""))
+        // §4.1's third host: an absolute path is the author's own, not a
+        // relative reference climbing out of the doc root.
+        #expect(html("![](/Users/x/pic.png)\n").contains("src=\"mdviewer://file/Users/x/pic.png\""))
+        #expect(html("![](file:///Users/x/pic.png)\n").contains("src=\"mdviewer://file/Users/x/pic.png\""))
+        // A space is the one thing authors leave unencoded.
+        #expect(html("![](<my pic.png>)\n").contains("src=\"mdviewer://doc/my%20pic.png\""))
     }
 
     /// SPEC 4.2: identity is the content hash, never the line — otherwise

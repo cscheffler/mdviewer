@@ -75,6 +75,33 @@ final class Editor {
     let textView: EditorTextView
     let layoutManager = NSTextLayoutManager()
 
+    /// Monospace, one single size, everywhere (§5.1).
+    static let baseFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+
+    /// What a character with no highlighting on it looks like. `TextFile`
+    /// decodes to a plain `String`, so the storage starts with no attributes at
+    /// all, and text carrying no `.foregroundColor` is drawn in black — legible
+    /// on a light appearance and all but invisible on a dark one, where the
+    /// pane's background is `textBackgroundColor` (§11).
+    ///
+    /// This is the seam M3 takes over: §5.1's tokenizer layers per-construct
+    /// attributes on top of these, so it never has to name a colour for "no
+    /// token here". The colours are semantic, so they re-resolve when the
+    /// appearance changes with no redraw hook of ours in the path.
+    static var baseAttributes: [NSAttributedString.Key: Any] {
+        [.font: baseFont, .foregroundColor: NSColor.textColor]
+    }
+
+    /// Applied per bind, not once at init: one editor serves every tab (§2.4),
+    /// so attributes set on the view reach only whichever document happened to
+    /// be bound at the time. Attribute-only edits post `.editedAttributes`, not
+    /// `.editedCharacters`, so this neither bumps `revision` nor dirties the
+    /// document.
+    static func applyBaseAttributes(to storage: NSTextStorage) {
+        storage.setAttributes(baseAttributes,
+                              range: NSRange(location: 0, length: storage.length))
+    }
+
     init(document: Document) {
         let container = NSTextContainer(
             size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
@@ -105,7 +132,12 @@ final class Editor {
         textView.isIncrementalSearchingEnabled = true
         textView.allowsUndo = true
         textView.isEditable = true
-        textView.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        textView.font = Editor.baseFont
+        // The view's own defaults, which is what an empty buffer types with —
+        // `applyBaseAttributes` covers the characters already in the storage.
+        textView.textColor = .textColor
+        textView.backgroundColor = .textBackgroundColor
+        textView.drawsBackground = true
         textView.textContainerInset = NSSize(width: 8, height: 10)
 
         textView.minSize = NSSize(width: 0, height: 0)
@@ -127,11 +159,21 @@ final class Editor {
     /// into a shorter one throws NSRangeException on the next keystroke.
     func bind(to document: Document, selection: NSRange) {
         document.attach(layoutManager)
+        Editor.applyBaseAttributes(to: document.storage)
         let length = document.storage.length
         let location = min(max(selection.location, 0), length)
         textView.setSelectedRange(
             NSRange(location: location, length: min(selection.length, length - location))
         )
+        // Re-parenting the layout manager changes what the text view *reads*
+        // but invalidates nothing it has already *drawn*: no content-change
+        // notification is posted, so the viewport keeps the outgoing
+        // document's fragments and the text view keeps its height, and the
+        // pane goes on showing the previous tab's text. Verified: rebinding a
+        // one-line document to a 400-line one left the view 394 pt tall until
+        // the viewport was laid out again.
+        layoutManager.textViewportLayoutController.layoutViewport()
+        textView.needsDisplay = true
     }
 }
 
