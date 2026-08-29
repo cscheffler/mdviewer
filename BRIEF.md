@@ -1,0 +1,11 @@
+This application is a markdown viewer/renderer and editor.
+
+I can already edit md as text, but that leaves a lot to be desired for rendering. I'm not looking for a full wysiwyg editor but rather a 2-pane left-right layout with synchronised scrolling.
+
+The right pane shows text with colour highlighting so it's easy to distinguish lines that are headings, or code blocks, for example. The right pane also shows bold as bold, etc. but with a monospace format. Not font size changes on the right so the monospace really is monospace, just colour, font weight, underline, italics, strikethrough, etc. No fancy editing or formatting tools; I'll just type text directly.
+
+The left pane shows the rendered markdown. There we want headings to have different font sizes, text rendered using a variable-width font, code blocks to be monospace and with syntax-specific colour-coding. Tables need to render as tables. Maths needs to render properly. Footnotes need to render in a different style and with footnote markers; make it configurable whether footnotes appear in the right margin aligned with the footnote anchor in the main text, whether they appear below the block containing the footnote anchor, or whether they appear at the end of the document, after the text in a separate footnotes section where footnotes appear as items in a list.
+
+I want functionality for saving the rendered markdown as a self-constained HTML file, containing CSS and Javascript, as needed.
+
+In addition to the footnote style setting described above, I also want to be able to set the typeface, and base font size for the rendered view and HTML output. Also, line and paragraph spacing, list item spacing, table spacing and padding, and anything else you can think of. Set sensible defaults for everything. The app remembers the settings between runs and also for particular markdown files. Associate settings with file paths, but since file paths can change (moved around) and file contents can change (via a text editor, for example), have a simple fallback: create a fuzzy content-based fingerprint for each file - something like hashing the first N lines of each file each line in the file and checking whether 80% (or something like that) matches. The settings should be clear about whether you are updating the global rendering settings or the settings for the file currently being viewed.
