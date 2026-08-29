@@ -33,11 +33,15 @@ Derived from `BRIEF.md`; decisions recorded in [§15](#15-decision-log).
 ### Definition of done
 
 A document containing headings, nested lists, a table, inline and display
-maths, footnotes in all three placement modes, fenced code in three
-languages, callouts, a wiki-link and YAML front matter renders correctly,
-scrolls in sync, exports to a self-contained HTML file that looks the same in
-Safari, and reopens two weeks later — after being renamed and edited — with
-its own settings intact.
+maths, footnotes in all three placement modes, fenced code in three languages,
+callouts, a wiki-link and YAML front matter renders correctly — front matter
+per the §3.4 setting, hidden by default — scrolls in sync, exports to a
+self-contained HTML file that looks the same in Safari on a machine that has
+the chosen typefaces, and reopens two weeks later, after being renamed and
+edited, with its own settings intact. A *copy* of it opens with its own.
+
+The same document can also be created from nothing: ⌘N, type, ⌘S, and every
+mechanism above applies to it from that moment on.
 
 ---
 
@@ -126,32 +130,64 @@ No other third-party code. KaTeX and highlight.js ship as plain files in
 | Source ranges, block and inline | native | drives scroll sync |
 | **YAML front matter** | **corrupts** the document | strip before parsing |
 | **Footnotes** | not supported | extract before parsing |
-| **Maths** | not supported | split `Text` nodes after parsing |
+| **Maths** | not supported | extract in the preprocessor (§3.1) |
 | **Callouts** | not supported | reinterpret `BlockQuote` after parsing |
-| **Wiki-links** | not supported | split `Text` nodes after parsing |
+| **Wiki-links** | not supported | re-slice raw source after parsing (§3.3) |
 
 > **Front matter is not a graceful degradation.** `---` parses as a thematic
 > break and the line beneath it becomes a setext H2. A file starting with
 > front matter renders as visible garbage unless it is stripped first.
 
+> **`Text` nodes are not raw source.** cmark decodes backslash escapes and
+> character entities before a `Text` node exists, so `\$`, `&dollar;` and `$`
+> all become the single character `$` in `Text.string` — and the string is
+> shorter than the source it came from. Verified: `Escaped \$5 and $x^2$ real.
+> Also \[not\] and a\*b and &dollar;9.` yields one `Text` node of 53 characters
+> reported over a 64-column span. **Never scan `Text.string` for custom
+> syntax.** §3.1 and §3.3 work from the original source instead.
+
 ### 3.1 Stage 1 — Preprocess (before `swift-markdown`)
 
-Operates on raw text, extracting constructs the parser would mangle.
+Operates on raw text, extracting what the parser would mangle — or would have
+already destroyed by the time an AST exists.
 
-**The blank-line substitution rule.** Extracted lines are replaced with empty
-lines, never deleted. This keeps the text handed to the parser line-for-line
-aligned with the original source, so every `SourceRange` the parser returns
-indexes the real file. Scroll sync depends on this invariant.
+**Encoding and line endings.** Files are read as UTF-8. A file that fails to
+decode is retried with a detected encoding and opened with a banner naming it;
+content that is not decodable text is refused with a clear message rather than
+opened as mojibake. The original line-ending style (LF, CRLF or lone CR) and
+any BOM are recorded on the document and reproduced on save, so ⌘S never
+rewrites every line of a CRLF file. Everything downstream sees LF only.
+
+**The offset-preservation rule.** Extracted constructs are replaced in place,
+never deleted:
+
+- extracted whole **lines** become empty lines;
+- extracted **inline spans** become a same-length run of U+E000, a private-use
+  character cmark passes through as ordinary text.
+
+Both keep the parser's view of the file aligned with the original line-for-line
+*and* column-for-column, so every `SourceRange` indexes real source. Scroll
+sync (§7) and inline re-slicing (§3.3) both depend on this; §13 tests it.
 
 1. **Front matter.** If line 1 is exactly `---`, scan to the next `---` line.
-   Capture the block, parse it as key/value pairs (a small scanner — no YAML
-   dependency; nested structures are stored as raw text). Blank the lines.
+   Capture the block and parse it as key/value pairs (a small scanner — no YAML
+   dependency; nested structures are kept as raw text). Blank the lines.
 2. **Footnote definitions.** Match `^\[\^([^\]]+)\]:\s*(.*)$` plus any
    subsequent indented continuation lines. Capture per identifier, blank the
    lines, and parse each captured body as its own sub-document so footnotes
    support full block markup.
+3. **Maths.** `$…$` and `\(…\)` inline; `$$…$$` and `\[…\]` display. Captured
+   here, in raw source, rather than after parsing, for two independent reasons:
+   `\$` is only distinguishable from `$` *before* cmark decodes escapes, and
+   delimiters may span inline markup (`$a *b* c$`) which would split across
+   several `Text` nodes. A `$` opens maths only when not followed by
+   whitespace, and closes on a `$` not preceded by whitespace, so
+   `costs $5 and $10` stays prose. Scanning skips code spans and fenced blocks,
+   tracked by the same lexer §6.1 uses. Each span becomes a same-length
+   placeholder and is recorded.
 
-Output: `PreprocessResult { text, frontMatter, footnoteDefinitions }`.
+Output: `PreprocessResult { text, frontMatter, footnoteDefinitions, mathSpans,
+lineEnding, encoding }`.
 
 ### 3.2 Stage 2 — Parse
 
@@ -164,47 +200,99 @@ Block level:
 - **Callouts.** A `BlockQuote` whose first paragraph begins with
   `[!TYPE]` (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`, case-insensitive)
   becomes a `Callout` node. An optional title follows on the same line;
-  `[!NOTE]-` / `[!NOTE]+` mark it collapsed/expanded. Unrecognised types fall
-  back to a plain blockquote.
+  `[!NOTE]-` / `[!NOTE]+` mark it collapsed or expanded. Unrecognised types
+  fall back to a plain blockquote.
 
-Inline level — walk `Text` nodes only, so anything inside `InlineCode` or a
-`CodeBlock` is untouched by construction:
+Inline level. Maths is already gone (§3.1). What remains is found by taking
+each `Text` node's `range` and **re-slicing the original source** across it —
+never by reading `Text.string`, for the reason boxed above. Code spans are
+`InlineCode` nodes rather than `Text`, so they stay protected by construction.
 
-- **Maths.** `$…$` and `\(…\)` inline; `$$…$$` and `\[…\]` display. A `$` opens
-  maths only when not followed by whitespace and closed by a `$` not preceded
-  by whitespace, and `\$` is a literal — so `costs $5 and $10` stays prose.
 - **Footnote references.** `[^id]` becomes a `FootnoteReference`. Numbering is
-  assigned by order of first appearance. A reference with no definition renders
+  by order of first appearance. A reference with no definition renders
   literally and is reported as a warning.
 - **Wiki-links.** `[[Target]]` and `[[Target|Label]]` become `WikiLink`.
+- **Maths placeholders.** Each U+E000 run is swapped back for its recorded span
+  as a `Math` node.
+
+Because the re-slice reads raw source, `\[^1]` and `\[\[x]]` are correctly left
+as literal text.
 
 ### 3.4 Stage 4 — Render HTML
 
 A recursive walker emitting an HTML string.
 
 - Every **block** element carries `data-src-line` (1-indexed start) and
-  `data-src-end`. This is the scroll-sync anchor set and the export keeps it
-  (harmless, and useful for debugging).
+  `data-src-end`. This is the scroll-sync anchor set, and the export keeps it.
 - Code blocks emit `<pre><code class="language-x">` for highlight.js.
 - Maths emits `<span class="math-inline">` / `<div class="math-display">`
   holding the raw TeX; KaTeX renders it in the web view.
 - Images resolve relative to the document's directory via the custom scheme.
 - Wiki-links emit `<a class="wikilink" data-target="…">`, plus
   `class="wikilink broken"` when the vault index has no match.
+- **Front matter** renders per the `frontMatterDisplay` setting (§8.3):
+  `hidden` (default), or `metadata` — a definition list in a
+  `<header class="front-matter">` above the first block. A recognised `title`
+  key sets the tab label, the exported `<title>` and the print header. No other
+  key carries meaning in v1.
 
 ### 3.5 Footnote placement
 
-Three modes, all from the same DOM, differing only in CSS and a small amount
-of positioning JavaScript.
+Three modes. **This is the one rendering setting that changes the DOM rather
+than the CSS**, so it does not travel §4.3's custom-property path and carries
+its own latency budget in §12. The AST is cached, so switching modes is a
+re-render, not a re-parse.
+
+Definitions are always *emitted* where `afterBlock` needs them — immediately
+after the block holding each definition's first reference. The other two modes
+hoist from there in JavaScript. Emitting at the deepest position and moving
+outward is the only workable direction: CSS cannot reparent, and an element
+that must end up inside a list item cannot be hoisted *into* one from a
+trailing section.
 
 | Mode | Mechanism |
 |---|---|
-| `endOfDocument` (default) | Definitions render in an ordered list in a trailing `<section class="footnotes">`, with back-links. Pure CSS. |
-| `afterBlock` | Each definition renders in a `<aside class="footnote-inline">` immediately after the block element containing its *first* reference. Pure CSS. |
-| `margin` | Definitions render as `<aside class="footnote-margin">` positioned in the right margin, vertically aligned to their reference. Requires JS to measure and to resolve collisions by pushing later notes down. Below a configurable window width the mode degrades automatically to `afterBlock`. |
+| `endOfDocument` (default) | JS moves every `<aside>` into a trailing `<section class="footnotes">` as an ordered list, adding back-links. |
+| `afterBlock` | No movement; the emitted position is the final one. |
+| `margin` | JS moves each `<aside>` into the right margin, aligned to its reference, pushing later notes down to resolve collisions. |
 
-The DOM contains every definition exactly once in all three modes; only
-placement and styling change, so switching modes needs no re-parse.
+**Where `afterBlock` places a nested reference.** An `<aside>` cannot sit
+between `<tr>`s or usefully inside a `<td>`. The rule: insert after the nearest
+ancestor block that is a direct child of the body — except inside a list item
+or blockquote, where it goes after the containing `<li>` or at the end of the
+`<blockquote>`. A reference anywhere in a table places after the whole
+`<table>`.
+
+**The `margin` threshold measures the preview pane's content width, not the
+window's**, since the preview is roughly half the window in the default split.
+Below the threshold the mode degrades to `afterBlock` and the pane shows a
+quiet indicator saying so — otherwise the setting simply looks broken. The
+export (§10) renders at a stated fixed width and emits margin-positioning JS
+that re-measures on load and on resize in the reader's browser, so an exported
+document degrades responsively instead of freezing at export-time geometry.
+
+### 3.6 Concurrency boundary
+
+`Document` and every `Markup` type are **not `Sendable`** — verified under
+Swift 6 language mode: *"type 'Document' does not conform to the 'Sendable'
+protocol"*. No AST value may cross an actor boundary.
+
+The whole pipeline — preprocess, parse, post-process, render — therefore runs
+inside one `nonisolated` function that builds the AST, uses it, and discards it
+before returning. Only a `Sendable` value crosses back to the main actor:
+
+```swift
+struct RenderResult: Sendable {
+    let html: String
+    let anchors: [Anchor]              // (line, elementID) for §7
+    let frontMatter: [String: String]
+    let warnings: [Warning]
+}
+```
+
+This also settles §6.1: where that section says the AST corroborates the lexer,
+it means the classifier re-parses on its own side. It never receives nodes from
+the render pipeline.
 
 ---
 
@@ -217,33 +305,102 @@ A `WKURLSchemeHandler` registered for `mdviewer://` serves:
 - `mdviewer://app/…` → files from the bundle (KaTeX, highlight.js, CSS)
 - `mdviewer://doc/…` → files relative to the current document's directory
 
-This avoids temp files, works for unsaved documents, resolves images anywhere
-on disk (the app is unsandboxed), and sidesteps `file://` origin restrictions.
+This avoids temp files, resolves images anywhere on disk (the app is
+unsandboxed), and sidesteps `file://` origin restrictions.
+
+For an **untitled document** (§9.6) there is no directory to resolve against.
+`mdviewer://doc/…` then fails closed: relative images render as a broken-image
+placeholder with a tooltip explaining that the document must be saved first.
+Absolute paths and `file://` URLs still resolve.
 
 ### 4.2 Update strategy
 
-Typing does **not** reload the web view. The pipeline runs off the main actor,
-debounced 120 ms, and the resulting HTML is applied by `evaluateJavaScript`
-replacing the body content, followed by KaTeX and highlight.js passes over
-newly inserted nodes only.
+Typing does **not** reload the web view. The pipeline runs off the main actor
+(§3.6), debounced 120 ms.
 
-Scroll position is preserved by re-anchoring: before the swap, record the
-`data-src-line` of the topmost visible block and its sub-element offset;
-after the swap, scroll back to that line. This is cheaper than DOM diffing and
-sufficient. If flicker proves noticeable in practice, upgrade to a keyed morph
-of block-level children.
+**Updates are a keyed morph of top-level blocks, not a body replacement.** Each
+top-level block carries its `data-src-line` and a hash of its rendered HTML.
+On update, the new block list is diffed against the live DOM by key: unchanged
+blocks are left completely untouched, changed ones are replaced in place, and
+inserts and removals are applied positionally. This is specified as the
+primary strategy rather than an optimisation, because everything else in this
+section depends on it:
 
-### 4.3 Settings as CSS
+- KaTeX and highlight.js run over **replaced blocks only** — with a whole-body
+  swap every node is newly inserted, so both would re-typeset the entire
+  document on every keystroke and the §12 budget would be unreachable;
+- the §7.1 anchor map is patched for the changed range instead of rebuilt;
+- preview text selection, the browser's find state, collapsed-callout state
+  and margin-footnote layout all survive an edit elsewhere in the document,
+  where a body swap would silently destroy them.
 
-Every rendering setting is a CSS custom property on `:root`. Changing a
-setting sets properties via JavaScript — no re-render, no re-parse, and the
-change is instant. The same property block is written into the export.
+Scroll position is preserved by re-anchoring across the morph: before applying,
+record the `data-src-line` of the topmost visible block and the offset within
+it; after applying, scroll back to it.
+
+A **structural change** — switching footnote placement (§3.5), toggling code
+line numbers or image captions, or changing the highlight.js theme — re-emits
+the whole body and accepts the loss, since these are deliberate user actions
+rather than keystrokes. §12 budgets them separately.
+
+### 4.3 Settings as CSS, and the settings that are not
+
+Most rendering settings are CSS custom properties on `:root`. Changing one sets
+properties via JavaScript — no re-render, no re-parse, instant. The same
+property block is written into the export.
+
+**Five settings are not custom properties** and must not be routed through
+this path, because they change the DOM or swap a whole stylesheet:
+
+| Setting | Why |
+|---|---|
+| Footnote placement | moves elements between parents (§3.5) |
+| Front-matter display | inserts or removes a `<header>` (§3.4) |
+| Code block line numbers | adds or removes per-line elements |
+| Image captions from alt text | inserts or removes `<figcaption>` |
+| Syntax highlighting theme | an entire stylesheet, not a variable |
+
+These trigger the structural-change path in §4.2. §8.3 marks them, and §12
+gives them their own budget.
+
+### 4.4 Navigation policy
+
+A `WKWebView` navigates in place by default, so without a policy a single click
+on an external link replaces the rendered document and the app has no way back.
+A `WKNavigationDelegate` therefore allows **only** `mdviewer://` requests and
+in-page fragments. Everything else is cancelled and routed:
+
+| Target | Behaviour |
+|---|---|
+| `http(s)://…` | opened in the default browser via `NSWorkspace.open`; the preview never navigates |
+| `#fragment` | scrolls within the preview; also the footnote back-link mechanism |
+| Wiki-link, resolved | opens that file as a tab per §9.5, including deduplication |
+| Wiki-link, unresolved | offers to create the file at the vault-relative path, then opens it |
+| `mailto:` and other schemes | handed to `NSWorkspace.open` |
+
+In the **exported** HTML there is no app to route to, so wiki-links emit a
+relative `href` to the target's path with the `.md` extension rewritten to
+`.html`, on the assumption that a linked set is exported together. An
+unresolved wiki-link exports as a `<span>`, never a dead `<a>`.
 
 ---
 
 ## 5. Source pane (right)
 
 An `NSTextView` (TextKit 2) with a custom highlighter.
+
+**Plain text only.** `NSTextView` defaults to rich text, so a paste from Pages,
+Word or a browser would carry that source's fonts, sizes and colours straight
+into the buffer — visibly breaking the brief's "no font size changes on the
+right". The view sets `isRichText = false`, `importsGraphics = false` and
+`allowsImageEditing = false`, and every paste is a plain-text paste. The only
+attributes in the text storage are the ones the highlighter puts there.
+
+**Find is enabled** (`usesFindBar = true`), which brings ⌘F, ⌘G and ⌘E for
+free. This is navigation, not formatting — the brief excluded formatting
+toolbars and insert-widgets — and a tool targeting 10,000-line documents needs
+some way to move around one. ⌘F in the preview routes to
+`WKWebView.find(_:configuration:)`. A heading outline is out of scope for v1.
 
 ### 5.1 Highlighting rules
 
@@ -271,15 +428,34 @@ italic, underline and strikethrough.
 | Front matter block | dimmed as metadata |
 | Hard line break (trailing spaces) | visible marker |
 
-### 5.2 Performance
+### 5.2 Performance and invalidation
 
-Highlighting is **not** the AST — waiting on a debounced full parse would make
-typing feel laggy. A line-oriented tokenizer runs synchronously on
-`NSTextStorage.processEditing`, re-scanning only the edited paragraph range
-extended to enclosing block boundaries (blank lines, or the enclosing fence
-when inside fenced code). Full scan on load only.
+Highlighting is **not** driven by the AST — waiting on the debounced parse
+would make typing feel laggy. A line-oriented tokenizer runs synchronously on
+`NSTextStorage.processEditing`.
 
-Target: under 16 ms per keystroke on a 10,000-line document.
+**Per-line entry state.** Every line caches the block state it *begins* in:
+in-fence (with the fence token and its indent), in-front-matter, in-HTML-block,
+in-list-continuation, or none. Re-scanning only the edited paragraph is wrong
+whenever an edit opens or closes a fence — opening a fenced block at the top of
+a file changes the class of every line beneath it, and with no carried state
+the rest of the document keeps stale colouring indefinitely. The same bug would
+reach typography marks (§6.5), which ride this pass.
+
+The rule is therefore: **re-scan forward from the edited line until the
+recomputed entry state matches the cached one, then stop.** In the common case
+that terminates within a line or two.
+
+The worst case — a fence toggled at line 1 of a 10,000-line file — re-scans
+everything, so it is kept off the keystroke path: the visible range is scanned
+synchronously, and the remainder in chunks across subsequent run-loop turns.
+A fence toggle therefore repaints what the user can see immediately and settles
+the rest without blocking typing.
+
+Full scan on load only.
+
+Target: under 16 ms per keystroke for the synchronous visible-range pass on a
+10,000-line document.
 
 ---
 
@@ -353,11 +529,26 @@ Some quotes are genuinely ambiguous. The tool says so rather than guessing.
 | whitespace before, letter after | opening quote | high |
 | letter or digit before, whitespace or punctuation after | closing quote | high |
 | `5'6"`, `a 30" monitor` — quote preceded by a digit | prime mark, leave straight | high |
+| **punctuation before, letter after** (`he said--"hello"`) | opening quote | high |
+| **punctuation before, whitespace after** | closing quote | high |
 | `'90s`, `'tis` — elision vs opening single quote | closing form proposed | **low** |
 | unbalanced quote within a paragraph | best guess proposed | **low** |
 
+The two punctuation rows exist because a dash substitution can change the
+character immediately before a quote; without them that quote would be
+unclassified before *and* after, which §6.6 relies on not happening.
+
 Automatic mode applies **high-confidence substitutions only**. Low-confidence
 ones always surface for confirmation, in both modes.
+
+**Pairing.** Quote direction is derived from the character classes on either
+side, per the table — not from an open/closed counter walking the paragraph.
+This matters for §6.6: a positional function gives the same answer on a second
+pass, whereas a counter would drift once any quote in the paragraph changed
+form. Already-curly quotes are read as quotes for the purpose of classifying
+their neighbours, but are not themselves rewritten unless the optional
+*normalise existing curly quotes* rule is enabled (off by default, so the tool
+never fights a deliberate choice).
 
 ### 6.4 Mode 1 — the substitution command
 
@@ -371,8 +562,8 @@ Two behaviours, remembered as a setting:
   applied as a *single* undoable action, followed by a summary:
   *"47 changes: 31 quotes, 16 dashes. 4 skipped as ambiguous."*
 - **Confirm each** — a sheet walks the substitutions showing before/after in
-  context, offering **Apply**, **Skip**, **Apply All Like This**, and
-  **Ignore In This Document**.
+  context, offering **Apply**, **Skip**, **Apply All Like This** (same rule and
+  same context type), and **Ignore In This Document**.
 
 Context is classified across the **whole document even when the scope is a
 selection**: whether a line sits inside a fenced code block depends on lines
@@ -380,16 +571,26 @@ above it, which may lie outside the selection. Classify globally, filter the
 resulting substitutions to the scope.
 
 Substitutions are applied **back to front by offset** so earlier ranges stay
-valid as lengths change (`--` → `–` shrinks by one, `–` → `--` grows by one).
-No substitution alters the line count, so the §3.1 line-offset invariant and
-scroll synchronisation are unaffected.
+valid as lengths change (`--` → `–` shrinks by one, `–` → `--` grows by one),
+and **dashes are applied before quotes**, so quote classification sees final
+neighbouring characters. No substitution alters the line count, so §3.1's
+offset-preservation invariant and scroll synchronisation are unaffected.
 
 ### 6.5 Mode 2 — live highlighting
 
 A toggle, **View ▸ Highlight Typography**, marks every character the tool would
 change, using a distinct underline that does not collide with the §5.1
-attribute set. It is recomputed on the same incremental pass as syntax
-highlighting (§5.2), so it costs no additional parse.
+attribute set. It rides the incremental pass of §5.2 — including that section's
+per-line entry state, without which a mark inside a fence would be misclassified.
+
+**Live marks are purely lexical.** §6.1's AST corroboration is unavailable
+here: the AST is produced by the debounced off-main pipeline and, per §3.6,
+never crosses back. Live marks therefore use the repair lexer alone and are
+*lower fidelity than the command's* — specifically, a construct the lexer only
+recognises with AST agreement is not marked live. The command in §6.4 remains
+the authority, and the count in the toolbar is the count of lexer-confident
+marks only. Saying this plainly is better than implying a parity the
+architecture cannot deliver.
 
 Per-occurrence interaction:
 
@@ -401,8 +602,13 @@ Per-occurrence interaction:
 This is the flow that makes the intended workflow work: type with straight
 quotes, watch them get marked, convert them with a keystroke while editing.
 
-Ignored occurrences are remembered per document (§9.1), so a deliberate choice
-is not re-proposed on every keystroke.
+**Ignores are keyed by content, not position.** A character offset is
+invalidated by the first applied substitution — dashes change length — and by
+any edit above it, so offset-keyed ignores would silently expire and
+re-propose, breaking idempotence in practice. An ignore is stored as
+`(rule id, the exact character, a normalised window of 16 characters either
+side)` and matches anywhere that window recurs. The list lives in the §9.1
+record as `ignoredSubstitutions`.
 
 ### 6.6 Idempotence
 
@@ -412,15 +618,20 @@ and verified by test.
 **By construction:**
 
 1. Substitution is a **pure function of position**. Each candidate's
-   replacement is computed from its context and neighbouring characters, never
-   from an accumulating state machine, so a second run recomputes the same
-   answer.
+   replacement is computed from its context and the character classes around
+   it, never from an accumulating state machine (§6.3), so a second run
+   recomputes the same answer.
 2. Replacements are **class-preserving**: a quote is only ever replaced by a
-   quote, a dash by a dash. Nothing else is inserted or deleted, so no
-   substitution can manufacture a new candidate elsewhere.
-3. The characters a decision depends on — surrounding whitespace, letters,
-   digits — are never themselves substituted, so no decision can change on the
-   second pass.
+   quote, a dash by a dash, and no character of any other class is inserted or
+   deleted. Length *may* change — `--` → `–` shrinks by one — so the invariant
+   is not "the text length is stable" but the stronger and more useful **no
+   substitution changes the character class of any position a classifier
+   consults**.
+3. Because a dash *is* a character a quote classifier consults, dashes are
+   substituted before quotes (§6.4) and §6.3 carries explicit
+   punctuation-before rows. A dash-adjacent quote therefore classifies
+   identically before and after the dash changes, and the second pass agrees
+   with the first.
 4. Structural positions are excluded *before* any rule runs, so a substitution
    can never alter block structure and therefore never alter the classification
    of anything else.
@@ -435,6 +646,10 @@ new context, so the second pass proposes nothing.
 - every fixture asserts `apply(apply(x)) == apply(x)`;
 - a property test over generated documents mixing prose, code, links, maths and
   front matter asserts the same invariant;
+- the invariant is asserted with a **non-empty ignore list**, not only on
+  virgin text, since ignores are part of the function's input;
+- dashes abutting quotes on either side are a dedicated fixture, being the case
+  premise 3 exists to cover;
 - for documents that already parse cleanly, applying the tool leaves the AST
   structurally identical — repairs only ever *add* structure, never remove it;
 - an explicit regression fixture covers `---` in every structural position.
@@ -445,9 +660,39 @@ new context, so the second pass proposes nothing.
 
 ### 7.1 Anchor map
 
-After each render, JavaScript collects `[data-src-line]` elements into a
-sorted array of `(line, offsetTop, height)` and hands it to Swift. The editor
-side derives `(line, yOffset)` from TextKit layout.
+**Preview side.** JavaScript collects `[data-src-line]` elements into a sorted
+array of `(line, offsetTop, height)`.
+
+The map is not built once "after each render" — several things move content
+*without* a render, and each one silently invalidates it:
+
+| Event | Why it moves content |
+|---|---|
+| KaTeX finishes typesetting | equations resize from raw TeX to laid-out maths |
+| highlight.js finishes | code blocks gain elements and can rewrap |
+| An image finishes loading | images stream in asynchronously over the custom scheme |
+| A web font finishes loading | metrics change document-wide |
+| A CSS custom property changes (§4.3) | restyles with no render at all |
+| Margin footnotes reposition (§3.5) | notes displace surrounding content |
+
+Map maintenance is therefore **event-driven, not render-driven**: it is patched
+after each keyed morph (§4.2, changed range only), and rebuilt on KaTeX and
+highlight completion, on `ResizeObserver` of the content element, on image and
+font load, and after applying CSS variables. A rebuild is cheap — one pass over
+block elements — so the correctness cost of rebuilding too often is far below
+the cost of scrolling against a stale map.
+
+**Editor side.** Deriving `(line, yOffset)` from TextKit 2 is *not* free, and
+the spec should not pretend otherwise: `NSTextLayoutManager` lays out lazily
+around the viewport and reports estimated geometry elsewhere, so on a
+10,000-line document an arbitrary line's y-offset is neither O(1) nor exact.
+
+The editor therefore maintains its own cache of `(line, yOffset)` for the
+laid-out region, built by enumerating layout fragments and extended on demand
+with `ensureLayout` for the small range interpolation actually needs. Outside
+the laid-out region, estimated geometry is used and the result is treated as
+approximate — acceptable, because the target of a scroll is by definition about
+to be laid out.
 
 ### 7.2 Mapping
 
@@ -457,7 +702,13 @@ block.
 
 - **Editor → preview**: topmost visible line + fractional progress through its
   block → interpolate → set `scrollTop`.
-- **Preview → editor**: `scrollTop` → interpolate → line → TextKit y-offset.
+- **Preview → editor**: `scrollTop` → interpolate → line → editor y-offset.
+
+**Interpolation runs inside the web view for the editor-driven direction.**
+Sending a target line over the JS bridge and letting the page interpolate costs
+one message; pulling the whole anchor map across to interpolate in Swift costs
+a round trip per frame. The bridge crossing is the reason §12 states sync as a
+bounded lag rather than a sub-frame guarantee.
 
 ### 7.3 Loop prevention
 
@@ -517,12 +768,33 @@ A scope selector at the top of the Settings window, always visible:
 - Editor and application settings are visibly disabled (with a reason) when
   the scope is a document, rather than hidden.
 
+**Scope follows the active tab.** Settings is a separate window from the tabbed
+main window, so switching tabs re-targets the selector live and the document
+name in the header updates with it. An in-progress edit is committed to the
+document it was made against before the switch, never carried across. Settings
+opens with **Global defaults** selected — the safer default, since the
+alternative silently creates per-document overrides the user did not intend.
+
 ### 8.3 Rendering settings
 
 These drive both the preview and the export.
 
+Five settings below are marked ⚙: they change the DOM rather than a CSS
+variable, so they take §4.2's structural-change path and §12's separate latency
+budget instead of §4.3's instant custom-property path.
+
+**Every typeface setting resolves to a CSS font *stack*, not a bare family
+name.** A locally-installed face named alone would export a stack no other
+machine can satisfy, and the reader's browser would fall back silently —
+breaking §1's promise that the export matches the preview. The picker offers a
+curated list (system serif, sans and mono, plus the common Apple faces), each
+mapped to a vetted stack ending in a generic family; the generated stack is
+shown and editable as free text for anything else. §1's "looks the same in
+Safari" holds unconditionally only on a machine that has the chosen face.
+
 **Page** — theme (auto/light/dark); background and text colour per theme;
-content max width; page padding; text alignment; hyphenation.
+content max width; page padding; text alignment; hyphenation; front-matter
+display ⚙ (`hidden` by default, or `metadata`, per §3.4).
 
 **Body text** — typeface; base size; line height; paragraph spacing;
 first-line indent (off by default); letter spacing.
@@ -533,8 +805,8 @@ automatic section numbering.
 
 **Code** — monospace typeface; size relative to base; inline-code background,
 padding, radius and colour; block background, border, radius and padding;
-syntax theme (light and dark); line numbers; wrap vs horizontal scroll; tab
-width.
+syntax theme ⚙ (light and dark); line numbers ⚙; wrap vs horizontal scroll;
+tab width.
 
 **Lists** — item spacing; indent; nested spacing; marker style and colour;
 marker-to-content gap; task checkbox style.
@@ -553,13 +825,13 @@ weight; default collapsed state.
 **Links** — colour; hover colour; underline (always / never / on hover);
 external-link indicator; wiki-link colour; broken wiki-link colour.
 
-**Images** — max width; alignment; caption from alt text; border, radius,
+**Images** — max width; alignment; caption from alt text ⚙; border, radius,
 shadow.
 
 **Maths** — display alignment (centred or left); size relative to base;
 equation numbering; space above and below display maths.
 
-**Footnotes** — **placement (margin / after-block / end-of-document)**; marker
+**Footnotes** — **placement ⚙ (margin / after-block / end-of-document)**; marker
 style (superscript numerals, symbols, or letters); size relative to base;
 colour; margin-note width; minimum window width before `margin` degrades;
 separator rule; back-links; section heading text.
@@ -624,9 +896,15 @@ the store.
   "fingerprint": ["a3f2…", "9c11…", "…"],
   "lineCount": 412,
   "lastOpened": "2026-08-24T10:00:00Z",
-  "overrides": { "footnotePlacement": "margin", "baseFontSize": 17 }
+  "overrides": { "footnotePlacement": "margin", "baseFontSize": 17 },
+  "ignoredSubstitutions": [
+    { "rule": "prose-quote", "char": "\"", "window": "…the word \"as-is\" stays…" }
+  ]
 }
 ```
+
+`ignoredSubstitutions` holds §6.5's content-keyed ignores. A record exists only
+for a document that has been saved at least once — see §9.6.
 
 ### 9.2 Fingerprinting
 
@@ -652,8 +930,22 @@ Jaccard would fall below threshold and lose the settings.
 
 1. Exact path match, if the record's path is this file → use it.
 2. Otherwise the best fingerprint match at or above threshold; ties broken by
-   most recently opened.
+   most recently opened — then disambiguated by the copy test below.
 3. Otherwise global defaults, and a new record is created on first override.
+
+**Copy versus rename.** A fingerprint match is ambiguous: the file may be the
+record's document under a new name, or a *copy* of it. Duplicating a template,
+or `report.md` → `report-v2.md`, matches just as strongly as a rename. Blindly
+reassigning the record's path would transfer the original's settings to the
+copy — and reopening the original would steal them back, leaving two documents
+fighting over one record forever and neither able to hold distinct settings.
+
+Before adopting a match, therefore, **stat the record's stored path**:
+
+- the stored path still exists and still fingerprint-matches its own record →
+  this is a **copy**. Clone the record: new UUID, new path, same overrides, and
+  leave the original untouched.
+- the stored path is gone → this is a **rename**. Reassign as before.
 
 Files with fewer than 5 distinct non-empty lines skip fingerprint matching
 entirely — too little signal, and false positives across stub files would be
@@ -677,7 +969,9 @@ external-change detection are ours to implement. §9.3 is that work; it is not
 optional polish. Recent Documents is the one exception — see §9.5.
 
 **Saving.** ⌘S writes; nothing else touches the file. A dot marks unsaved
-changes; closing a dirty tab prompts.
+changes; closing a dirty tab prompts. The write reproduces the document's
+recorded encoding, BOM and line-ending style (§3.1), so saving a CRLF file does
+not rewrite every line of it.
 
 **Crash recovery.** Dirty buffers are journalled to `drafts/` 2 s after typing
 stops, keyed to the origin path. A clean save deletes the draft. On launch,
@@ -686,8 +980,34 @@ surviving drafts restore as dirty tabs with a banner explaining why.
 **External changes.** A `DispatchSourceFileSystemObject` watches each open
 file. If the buffer is clean, reload silently and preserve scroll position. If
 dirty, show a non-blocking banner offering *Reload and discard mine* or *Keep
-mine*. Deleted or renamed files mark the tab detached and leave the buffer
-untouched.
+mine*.
+
+> **A vnode watch does not survive the saves it exists to detect.**
+> `DispatchSourceFileSystemObject` is bound to an inode through an open file
+> descriptor, not to a path. Almost every editor saves by write-temp-then-
+> rename — including MDViewer itself, since this section mandates atomic
+> writes — which unlinks the watched inode. The watcher fires `.delete` or
+> `.rename`, and a naive rule would mark the tab *detached* on exactly the
+> ordinary external edit the brief cares about, then go deaf.
+
+So `.delete` and `.rename` are **not** conclusive. On either, re-stat the
+original path after a short settle:
+
+- a file is there → treat it as an external modification (clean → reload,
+  dirty → banner), close the stale descriptor and re-arm a fresh watch on the
+  new inode;
+- nothing is there → *then* mark the tab detached.
+
+The app's own writes are suppressed by recording the inode and mtime it just
+wrote and ignoring the next event that matches.
+
+**Detached** means the buffer is intact but has no backing file. The tab keeps
+its content and its dirty state, the title gains a struck-through path, and ⌘S
+opens a Save As sheet defaulted to the old location rather than silently
+recreating the file.
+
+§9.4's recursive vault watch uses **FSEvents**, not `DispatchSource` — watching
+a whole tree by descriptor does not scale and has the same rename blindness.
 
 ### 9.4 Vault
 
@@ -703,9 +1023,21 @@ own directory.
 
 **Declaration.** `App/Info.plist` declares `CFBundleDocumentTypes` for
 markdown. The type is `net.daringfireball.markdown` — verified system-declared,
-non-dynamic, conforming to `public.plain-text`. There is no `public.markdown`;
-do not reference one. Extensions covered: `md`, `markdown`, `mdown`, `mkd`,
-`mkdn`, `mdwn`. Role is `Editor`, since MDViewer writes as well as renders.
+non-dynamic, and conforming to `public.plain-text`. There is no
+`public.markdown`; do not reference one. Role is `Editor`, since MDViewer
+writes as well as renders.
+
+**That type covers only two extensions.** Verified on macOS 26:
+
+| Extension | Resolves to |
+|---|---|
+| `.md`, `.markdown` | `net.daringfireball.markdown` — declared, conforming |
+| `.mdown`, `.mkd`, `.mkdn`, `.mdwn` | dynamic UTIs (`dyn.ah62d4rv4ge…`), undeclared, **not** conforming to `public.plain-text` |
+
+An `LSItemContentTypes` binding therefore routes `.md` and `.markdown` and
+silently ignores the rest. To cover the other four, `Info.plist` also carries a
+`UTImportedTypeDeclarations` entry conforming to `net.daringfireball.markdown`
+that claims them as `public.filename-extension` tags.
 
 **Handler rank is `Alternate`, deliberately.** MDViewer appears in *Open With*
 without claiming ownership of `.md`. Something else almost certainly already
@@ -744,6 +1076,45 @@ first active.
 standard Recents menu without adopting `NSDocument` anywhere, recovering one of
 the capabilities §9.3 otherwise gives up.
 
+### 9.6 New and untitled documents
+
+⌘N creates an **untitled document**: a new tab, an empty buffer, no path, and
+no §9.1 record. The persistence design is path-keyed throughout, so every
+path-dependent mechanism needs an explicit answer for this state.
+
+| Mechanism | Behaviour with no path |
+|---|---|
+| §9.1 record | none exists; the document uses global settings |
+| §8.2 settings scope | document scope is available, but overrides are held in memory until first save |
+| §9.2 fingerprint | not computed; nothing to match against |
+| §9.3 draft journal | keyed by the tab's UUID instead of an origin path |
+| §4.1 `mdviewer://doc/…` | fails closed; relative images show a placeholder saying the document must be saved first |
+| §9.3 external-change watch | none; there is no file to watch |
+| §10 export | permitted; the sheet defaults to the last export directory |
+| Tab title | *Untitled*, *Untitled 2*, …, replaced by the filename on save |
+
+**⌘S on an untitled document opens a Save As sheet.** On save, in order:
+
+1. the file is written at the chosen path, with LF endings and no BOM;
+2. a §9.1 record is created, adopting any in-memory overrides;
+3. the fingerprint is computed for the first time;
+4. the UUID-keyed draft is deleted and journalling re-keys to the path;
+5. the tab title, the §9.3 watch and `mdviewer://doc/…` all attach to the path.
+
+**Save As on a document that already has a path** writes to the new location
+and re-points the tab. The original file is left as it was, and the record
+follows the tab — with §9.2's copy test correctly treating the original as a
+separate document should it be reopened later.
+
+**Empty state.** Closing the last tab leaves the window open on an empty state
+— app icon, the shortcuts for New and Open, and a Recents list — rather than
+closing the window or quitting. ⌘W on the last tab empties it; ⌘Q quits. This
+matters because one window holds all session state, so closing it would discard
+the session.
+
+An untitled document that is still empty and unedited closes without a prompt.
+Any content makes it dirty, and closing prompts to save.
+
 ## 10. HTML export
 
 **The export is the preview.** An offscreen `WKWebView` renders the document
@@ -762,7 +1133,16 @@ Produced file contains:
 | Code highlighting | pre-rendered spans plus the theme CSS; no JavaScript needed |
 | Local images | base64 data URIs |
 | Remote images | left as URLs by default; option to fetch and inline |
+| Wiki-links | relative `href` with `.md` rewritten to `.html` (§4.4); unresolved ones emit a `<span>`, never a dead link |
+| Front matter | omitted from the body; a recognised `title` becomes the document `<title>` (§3.4) |
 | JavaScript | only for `margin` footnotes and collapsible callouts; omitted entirely when neither is present |
+
+**Render width.** The offscreen web view renders at a fixed, stated width
+(1100 px content box) so export is deterministic and independent of the user's
+current window size. Margin footnotes are *not* frozen at that geometry: the
+emitted positioning JavaScript re-measures on load and on resize in the
+reader's browser, and degrades to `afterBlock` below the §3.5 threshold there
+too. An exported document therefore reflows properly on a phone.
 
 The result opens correctly from a file, an email attachment, or an archive,
 with no network access and no sidecar files.
@@ -791,16 +1171,23 @@ print stylesheet.
 
 | Operation | Target |
 |---|---|
-| Keystroke → source highlight, 10k lines | < 16 ms |
-| Keystroke → preview updated, 5k lines | < 250 ms (120 ms debounce + render) |
+| Keystroke → source highlight, visible range, 10k lines | < 16 ms |
+| Fence toggle → visible range correct, 10k lines | < 16 ms; remainder settles incrementally (§5.2) |
+| Keystroke → preview updated, 10k lines with maths | < 250 ms (120 ms debounce + keyed morph of changed blocks) |
 | Open a 1 MB document | < 1 s to first paint |
-| Scroll sync latency | < 1 frame at 60 Hz |
-| Settings change → preview restyled | < 50 ms (CSS variables only) |
+| Scroll sync lag | < 2 frames at 60 Hz, bounded not guaranteed — one JS bridge crossing is in the path (§7.2) |
+| Settings change → preview restyled (CSS variables) | < 50 ms |
+| Settings change → structural (the five ⚙ settings, §4.3) | < 400 ms; a full re-emit, not a restyle |
 | Typography marks recomputed, 10k lines | within the §5.2 keystroke budget |
 | Export a 5k-line document | < 2 s |
 
-Parsing and HTML generation run off the main actor; only the final assignment
-hops back, per the concurrency convention in `CLAUDE.md`.
+The preview budget is stated at 10k lines *with maths* deliberately: it is only
+reachable because §4.2 morphs changed blocks rather than replacing the body, so
+KaTeX and highlight.js touch a handful of blocks per keystroke instead of the
+whole document. If the morph is ever bypassed, this row is unachievable.
+
+Parsing and HTML generation run off the main actor inside the single
+`nonisolated` function of §3.6; only the `Sendable` `RenderResult` hops back.
 
 ---
 
@@ -814,19 +1201,30 @@ construct and each footnote mode. Fixtures live in `Tests/Fixtures/`.
 
 **Preprocessor.** Front matter with and without trailing content; `---` that
 is a genuine thematic break rather than front matter; footnote definitions with
-multi-paragraph bodies; **the line-offset invariant** — for every fixture,
-assert that each AST node's reported line matches the original file's line.
+multi-paragraph bodies; **the offset-preservation invariant** — for every
+fixture, assert that each AST node's reported line *and column* match the
+original file's, including after maths placeholder substitution.
+
+**Encoding and line endings.** CRLF and lone-CR fixtures through the whole
+pipeline; a BOM; a UTF-16 file; a file that is not decodable text; and a
+round-trip assertion that opening and saving an unmodified CRLF file leaves the
+bytes byte-identical.
 
 **Inline extensions.** Maths delimiters against adversarial input: currency
-(`$5 and $10`), escaped `\$`, `$` inside code spans and fenced blocks, unclosed
-delimiters, display maths spanning lines.
+(`$5 and $10`), escaped `\$`, `&dollar;`, `$` inside code spans and fenced
+blocks, unclosed delimiters, display maths spanning lines and spanning inline
+markup (`$a *b* c$`). **A `Text`-offset-to-source-offset test** asserting that
+re-slicing recovers the original bytes for a node containing escapes and
+entities — the failure mode that makes scanning `Text.string` unsound.
 
 **Settings resolution.** Override merge; global change propagating to
 non-overriding documents; revert-to-global; scope isolation.
 
 **Fingerprinting.** Identical file; renamed; appended (must still match);
 heavily edited (must fall below threshold); two unrelated files (must not
-match); short files (skipped); the containment-vs-Jaccard case explicitly.
+match); short files (skipped); the containment-vs-Jaccard case explicitly; and
+**a copied file must not steal the original's record** — open a copy, assert
+the original keeps its overrides and the copy gets a cloned record (§9.2).
 
 **Typographic substitution.** Context classification for every row of the
 §6.2 table, including the broken-link case the AST misclassifies as prose.
@@ -835,8 +1233,24 @@ every fixture, as a property test over generated documents mixing prose, code,
 links, maths and front matter, as AST-stability for already-clean documents,
 and as an explicit fixture for `---` in every structural position.
 
+**Source tokenizer invalidation.** Toggling a fence at line 1 of a long
+fixture must recolour every following line; the same for opening and closing a
+front-matter fence and an HTML block. Assert the entry-state cache terminates
+the rescan early in the common case.
+
 **Sync mathematics.** Interpolation as pure functions over synthetic anchor
-maps, including empty and single-anchor edge cases.
+maps, including empty and single-anchor edge cases. Anchor-map invalidation is
+tested on a maths-and-image-heavy fixture, not a text-only one — asserting the
+map is rebuilt after KaTeX, after image load, and after a CSS-variable change.
+
+**Editor behaviour.** Pasting styled, smart-quoted text from a rich-text source
+leaves only characters and the highlighter's own attributes in the text
+storage (§5).
+
+**Document lifecycle.** ⌘N then ⌘S creates a record and re-keys the draft;
+Save As on a saved document leaves the original file and lets §9.2 treat it as
+a separate document; closing the last tab leaves the window on the empty state
+(§9.6).
 
 **Visual.** `make shot` after each UI milestone, per `CLAUDE.md`.
 
@@ -850,15 +1264,24 @@ Each milestone ends in something runnable and demonstrable.
 Replace the template's sample app. Single window, in-app tab bar (memory
 only), split pane, `NSTextView` + `WKWebView`, open/save a file. Declare the
 document types of §9.5 and route every entry point, with path deduplication.
+Also the document lifecycle of §9.6: ⌘N, untitled tabs, Save As, and the
+empty state. This cannot be deferred — the persistence model of M6 is path-keyed
+throughout and cannot absorb pathless documents after the fact.
 **Done when:** a `.md` file opens from Finder, the Dock and `open`, lands as an
-active tab, shows raw text both sides, saves — and opening it twice focuses the
-existing tab instead of duplicating it.
+active tab, shows raw text both sides, saves — opening it twice focuses the
+existing tab instead of duplicating it — and ⌘N, Save As, and closing the last
+tab all behave as §9.6 specifies.
 
 ### M1 — Pipeline core
-`swift-markdown` integrated. Preprocessor with front-matter stripping and the
-blank-line substitution rule. HTML renderer with `data-src-line`. Base CSS.
+`swift-markdown` integrated behind the `nonisolated` boundary of §3.6, returning
+a `Sendable RenderResult`. Preprocessor with encoding and line-ending handling,
+front-matter stripping and the offset-preservation rule. HTML renderer with
+`data-src-line`. Base CSS. The keyed block morph of §4.2 — specified here, not
+deferred, because §12's preview budget is unreachable without it.
 **Done when:** CommonMark, tables, strikethrough and task lists render
-correctly; the line-offset invariant test passes.
+correctly; the offset-preservation invariant holds for line *and* column,
+including through a CRLF fixture; and editing one block leaves the other blocks'
+DOM nodes untouched.
 
 ### M2 — Extensions
 Footnote extraction and all three placement modes. Maths via KaTeX. Callouts.
@@ -880,37 +1303,44 @@ live application.
 **Done when:** every listed setting changes the preview immediately, and
 global-vs-document scope is unambiguous on screen.
 
-### M6 — Typographic substitution
+### M6 — Persistence
+Settings store, fingerprinting with the copy-versus-rename test, session and
+tab restore, crash-recovery drafts, external-change detection with the
+re-stat-and-re-arm rule of §9.3, vault index and wiki-link resolution.
+**Done when:** a renamed *and* edited file reopens with its own settings, a
+*copied* file does not steal them, an external save from another editor
+reloads rather than detaching, and a force-quit loses nothing.
+
+### M7 — Export
+Offscreen render at the fixed width, DOM serialisation, asset inlining, KaTeX
+font embedding, image base64, wiki-link rewriting. Copy as HTML; print
+stylesheet.
+**Done when:** an exported file matches the preview in Safari with the network
+off, reflows on a narrow window, and passes the §1 definition of done.
+
+### M8 — Typographic substitution
 Repair lexer and context classifier, the §6.2 rule table, confidence model,
-the Fix Typography command in both automatic and confirm modes, and live
-highlighting with per-occurrence fixes.
+the Fix Typography command in both automatic and confirm modes, live
+highlighting with per-occurrence fixes, and the content-keyed ignore list
+(§6.5) added to the §9.1 record.
 **Done when:** every §6.2 context classifies correctly — including a
 smart-quoted link, which the AST reports as prose — and the idempotence
-property test passes over the generated corpus.
-
-### M7 — Persistence
-Settings store, fingerprinting, session and tab restore, crash-recovery
-drafts, external-change detection, vault index and wiki-link resolution,
-and the per-document ignored-substitution list from §6.5.
-**Done when:** a renamed *and* edited file reopens with its own settings, and
-a force-quit loses nothing.
-
-### M8 — Export
-Offscreen render, DOM serialisation, asset inlining, KaTeX font embedding,
-image base64. Copy as HTML; print stylesheet.
-**Done when:** an exported file matches the preview in Safari with the network
-off, and passes the §1 definition of done.
+property test passes over the generated corpus with a non-empty ignore list.
 
 ### M9 — Polish
 Dark mode across both panes, performance pass against §12, accessibility
 sweep, real app icon, keyboard shortcut review, error and empty states.
 
 **Ordering rationale.** M1–M2 come before M3–M4 because the HTML anchor scheme
-constrains the sync design. M6 needs both the source tokenizer from M3 and the
-rule toggles from M5, so it cannot precede either. M5 before M7 because there
-is no point persisting a settings model that is still changing shape. M8 is
-last among features because it consumes the finished renderer rather than
-duplicating it.
+constrains the sync design. M5 before M6 because there is no point persisting a
+settings model that is still changing shape. M7 consumes the finished renderer
+rather than duplicating it, so it follows everything that shapes the DOM.
+
+M8 is last among features deliberately. Typographic substitution needs the
+source tokenizer from M3 and the rule toggles from M5, so it could in principle
+land earlier — but it is the one feature not requested in `BRIEF.md`, and
+sequencing it ahead of per-file settings (M6) and self-contained export (M7),
+both explicit requirements, would put discretionary work in front of the brief.
 
 ---
 
@@ -932,6 +1362,14 @@ duplicating it.
 | 12 | Substitution inside code defaults to confirm, not auto | a string literal may legitimately contain a typographic quote or dash |
 | 13 | Structural dashes are excluded from substitution, with no toggle | `---` → `—` silently destroys thematic breaks and front-matter fences |
 | 14 | Declares `net.daringfireball.markdown` at rank `Alternate`, not `Owner` | appears in *Open With* without hijacking `.md` from the editor that already holds it |
+| 15 | Maths is extracted in the preprocessor, not from `Text` nodes | cmark decodes escapes and entities before a `Text` node exists, so `\$` is unrecoverable there (§3.1) |
+| 16 | The whole pipeline runs in one `nonisolated` function returning a `Sendable` result | `Document` is not `Sendable` under Swift 6 — verified (§3.6) |
+| 17 | Preview updates by keyed block morph, not body replacement | the only way KaTeX and highlight.js stay incremental and selection survives an edit (§4.2) |
+| 18 | Footnote definitions are emitted at the `afterBlock` position and hoisted outward | CSS cannot reparent, and hoisting *into* a list item is impossible (§3.5) |
+| 19 | A fingerprint match clones the record when the stored path still exists | otherwise a copied file steals the original's settings, permanently (§9.2) |
+| 20 | `.delete` and `.rename` from the file watch are not conclusive | atomic write-temp-then-rename saves unlink the watched inode, so this is the common case (§9.3) |
+| 21 | Live typography marks are lexical-only, and said to be lower fidelity | the AST never crosses back from the render pipeline, so parity is unachievable (§6.5) |
+| 22 | Typographic substitution sequenced last among features | it is the one feature not in `BRIEF.md`; the brief's own deliverables ship first (§14) |
 
 ---
 
@@ -944,6 +1382,9 @@ duplicating it.
 | Fingerprint false positives across boilerplate-heavy files | minimum-line floor; path always wins; containment tuned by test corpus |
 | Web view scroll and TextKit layout use different coordinate models | interpolation isolated behind pure functions with dedicated tests |
 | KaTeX cannot render some TeX | render the failure inline in red with the source visible, never silently blank |
+| A fence toggled at the top of a huge file blows the keystroke budget | visible range scanned synchronously, remainder incrementally across run-loop turns (§5.2) |
+| The keyed morph proves harder than a body swap | it is M1 scope rather than a deferred optimisation, precisely so this is discovered early (§4.2) |
+| Margin-footnote JS misbehaves in a reader's browser | it re-measures on load and resize and degrades to `afterBlock` below the threshold, rather than baking in export-time geometry (§10) |
 | Substitution proposes a change the author meant to keep | per-document ignore list; low-confidence cases never auto-apply; a whole run is one undo step |
 | Re-implementing `NSDocument` behaviour is underestimated | §9.3 scoped explicitly as M6 work, not polish |
 
