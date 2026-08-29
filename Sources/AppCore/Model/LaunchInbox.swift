@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 /// `application(_:open:)` can fire before the workspace exists, so incoming
@@ -18,7 +17,7 @@ public final class LaunchInbox {
         guard !pending.isEmpty else { return }
         let queued = pending
         pending.removeAll()
-        workspace.open(queued)
+        deliver(queued, to: workspace)
     }
 
     public func receive(_ urls: [URL]) {
@@ -26,8 +25,14 @@ public final class LaunchInbox {
             pending.append(contentsOf: urls)
             return
         }
+        deliver(urls, to: workspace)
+    }
+
+    /// Both paths end here: a document that arrives while the app is in the
+    /// background must still surface, and a queued one drained at launch is no
+    /// different (§9.5).
+    private func deliver(_ urls: [URL], to workspace: Workspace) {
         workspace.open(urls)
-        NSApp.activate()
-        NSApp.windows.first?.makeKeyAndOrderFront(nil)
+        MainWindow.present()
     }
 }

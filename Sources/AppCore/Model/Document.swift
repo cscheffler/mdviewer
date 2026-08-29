@@ -19,19 +19,43 @@ public final class Document {
     public let id: UUID
     public private(set) var url: URL?
     public private(set) var encoding: String.Encoding
-    public private(set) var lineEnding: LineEnding
-    public private(set) var hasBOM: Bool
+    public private(set) var lineEndings: LineEndings
+    public private(set) var bom: ByteOrderMark
     public private(set) var isDirty: Bool = false
 
+    /// Bumped on every character edit to the storage, whatever made it.
+    /// `NSTextStorage` is not observable, so reading `text` registers no
+    /// dependency and a view watching it never sees typing. This counter is
+    /// the observable edit signal (§2.4) — M1's debounced render and M3's
+    /// highlighter ride the same one.
+    public private(set) var revision: Int = 0
+
     @ObservationIgnored public let storage = NSTextStorage()
+
+    /// The storage is wrapped exactly once. Two `NSTextContentStorage`s over
+    /// one `NSTextStorage` corrupt typing — verified: with three editors bound
+    /// to one document, typing "abcde" stored "edcba", because each content
+    /// storage inserts at its own stale index. Editors attach their own layout
+    /// manager to this one instead (§2.4).
+    @ObservationIgnored let contentStorage = NSTextContentStorage()
+
+    /// Undo belongs to the document, not the window (§2.4). Left to the text
+    /// view, every tab shares the window's manager and ⌘Z in one tab reverts
+    /// another tab's edit invisibly.
+    @ObservationIgnored let undoManager = UndoManager()
+
+    @ObservationIgnored private var editObserver: StorageEditObserver?
 
     public init(id: UUID = UUID(), file: TextFile = TextFile(text: ""), url: URL? = nil) {
         self.id = id
         self.url = url
         self.encoding = file.encoding
-        self.lineEnding = file.lineEnding
-        self.hasBOM = file.hasBOM
+        self.lineEndings = file.lineEndings
+        self.bom = file.bom
         storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: file.text)
+        contentStorage.textStorage = storage
+        // Attached after the initial fill so loading a file is not an edit.
+        editObserver = StorageEditObserver(document: self, storage: storage)
     }
 
     public static func open(_ url: URL) throws -> Document {
@@ -49,7 +73,18 @@ public final class Document {
     /// Assigned by `Workspace` when an untitled document is created.
     public var untitledName: String = "Untitled"
 
-    public func noteEdited() {
+    /// Binds one editor's layout manager to this document, detaching it from
+    /// whatever it was showing before so a document is never displayed by two
+    /// content managers at once.
+    func attach(_ layoutManager: NSTextLayoutManager) {
+        guard layoutManager.textContentManager !== contentStorage else { return }
+        layoutManager.textContentManager?.removeTextLayoutManager(layoutManager)
+        contentStorage.addTextLayoutManager(layoutManager)
+        contentStorage.primaryTextLayoutManager = layoutManager
+    }
+
+    fileprivate func storageDidEdit() {
+        revision &+= 1
         isDirty = true
     }
 
@@ -68,6 +103,8 @@ public final class Document {
 
     /// Writes atomically, reproducing the recorded encoding, BOM and line
     /// endings so an unmodified CRLF file round-trips byte-identically (§9.3).
+    /// The bytes are produced before anything is written: an encode that fails
+    /// must leave the file on disk as it was.
     public func save(to destination: URL? = nil) throws {
         guard let target = destination ?? url else {
             throw CocoaError(.fileNoSuchFile)
@@ -75,11 +112,50 @@ public final class Document {
         let file = TextFile(
             text: text,
             encoding: encoding,
-            lineEnding: lineEnding,
-            hasBOM: hasBOM
+            lineEndings: lineEndings,
+            bom: bom
         )
         try file.encoded().write(to: target, options: .atomic)
         url = target
         isDirty = false
+    }
+
+    /// The offered way out when the recorded encoding cannot represent what
+    /// the user has typed — UTF-8 can represent anything.
+    public func convertToUTF8() {
+        encoding = .utf8
+        if bom != .utf8 { bom = .none }
+    }
+}
+
+/// Turns `NSTextStorage.didProcessEditing` into `Document.revision`.
+///
+/// Kept as a separate `NSObject` rather than making `Document` the storage's
+/// delegate: the delegate slot belongs to whoever wants to rewrite attributes
+/// mid-edit, and M3's highlighter will want it.
+@MainActor
+private final class StorageEditObserver: NSObject {
+    private weak var document: Document?
+
+    init(document: Document, storage: NSTextStorage) {
+        self.document = document
+        super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(storageDidProcessEditing),
+            name: NSTextStorage.didProcessEditingNotification,
+            object: storage
+        )
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    /// Posted synchronously from whichever edit caused it, which for this
+    /// app is always a main-actor one.
+    @objc private func storageDidProcessEditing(_ notification: Notification) {
+        guard let storage = notification.object as? NSTextStorage,
+              storage.editedMask.contains(.editedCharacters)
+        else { return }
+        document?.storageDidEdit()
     }
 }

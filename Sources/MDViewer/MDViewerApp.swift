@@ -5,21 +5,47 @@ import SwiftUI
 @main
 struct MDViewerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var workspace = Workspace()
+
+    static let mainWindowID = "main"
 
     var body: some Scene {
-        WindowGroup {
-            RootView()
-                .environment(workspace)
-                .task { LaunchInbox.shared.attach(workspace) }
+        // One `Window`, not a `WindowGroup`: one window holds all session
+        // state (§9.3), and a group opens another window over the same
+        // workspace for every incoming document — verified, five `open -a`
+        // calls left six windows stacked on one another.
+        Window("MDViewer", id: Self.mainWindowID) {
+            RootScene(workspace: appDelegate.workspace)
         }
         .defaultSize(width: 1100, height: 720)
-        .commands { AppCommands(workspace: workspace) }
+        .commands { AppCommands(workspace: appDelegate.workspace) }
+    }
+}
+
+/// Wiring: gives AppCore the one thing it cannot do for itself — reopening a
+/// closed `Window` scene — and hands over the queued launch URLs once the
+/// workspace is on screen (§9.5).
+private struct RootScene: View {
+    let workspace: Workspace
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        RootView()
+            .environment(workspace)
+            .task {
+                MainWindow.raise = {
+                    openWindow(id: MDViewerApp.mainWindowID)
+                    NSApp.activate()
+                    NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+                }
+                LaunchInbox.shared.attach(workspace)
+            }
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    let workspace = Workspace()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
@@ -33,5 +59,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// One window holds all session state, so closing it must not quit (§9.6).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// ⌘Q with unsaved buffers. M0 has no draft journal — that is M6 — so the
+    /// documents are reviewed one by one and a cancel stops the quit (§9.3).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard workspace.tabs.contains(where: { workspace.needsSavePrompt($0) }) else {
+            return .terminateNow
+        }
+        Task {
+            let clear = await DocumentActions.reviewBeforeQuitting(workspace)
+            NSApp.reply(toApplicationShouldTerminate: clear)
+        }
+        return .terminateLater
     }
 }

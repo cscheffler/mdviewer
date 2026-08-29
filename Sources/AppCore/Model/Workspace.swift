@@ -1,5 +1,47 @@
+import AppKit
 import Foundation
 import Observation
+
+/// Something the window has to tell the user about. Typed rather than a bare
+/// string so a Save As clash can name the tab holding the path and offer to
+/// switch to it (§9.6), and a refused encode can offer UTF-8 (§3.1), instead
+/// of a dead-end OK.
+public enum WorkspaceAlert {
+    case message(String)
+    case pathAlreadyOpen(TabModel, URL)
+    case encodingCannotRepresent(TabModel, URL?, String.Encoding)
+}
+
+@MainActor
+extension WorkspaceAlert {
+    var title: String {
+        switch self {
+        case .message:
+            "Couldn’t complete that"
+        case .pathAlreadyOpen(_, let url):
+            "“\(url.lastPathComponent)” is already open"
+        case .encodingCannotRepresent(_, _, let encoding):
+            "This document can’t be saved as \(TextFileError.name(of: encoding))"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .message(let text):
+            text
+        case .pathAlreadyOpen(let clash, _):
+            """
+            It’s open in the tab “\(clash.title)”. Two tabs over one file would \
+            save over each other, so the destination was refused.
+            """
+        case .encodingCannotRepresent(_, _, let encoding):
+            """
+            It contains characters \(TextFileError.name(of: encoding)) has no \
+            room for. Saving as UTF-8 keeps them; the file was left as it was.
+            """
+        }
+    }
+}
 
 /// The single window's state (§2.4). Owns the tab array and every route by
 /// which a document enters the app (§9.5).
@@ -8,9 +50,15 @@ import Observation
 public final class Workspace {
     public private(set) var tabs: [TabModel] = []
     public var activeTabID: TabModel.ID?
-    public private(set) var lastError: String?
+    public private(set) var alert: WorkspaceAlert?
 
-    public init() {}
+    /// The standard Recents list, populated without adopting `NSDocument`
+    /// (§9.5). Mirrored here so the menu and the empty state observe it.
+    public private(set) var recentDocuments: [URL] = []
+
+    public init() {
+        recentDocuments = NSDocumentController.shared.recentDocumentURLs
+    }
 
     public var activeTab: TabModel? {
         guard let activeTabID else { return nil }
@@ -31,29 +79,46 @@ public final class Workspace {
     /// Opening an already-open file focuses its tab rather than duplicating it.
     /// Deduplication is required, not a nicety (§9.5).
     @discardableResult
-    public func open(_ url: URL) -> TabModel? {
+    public func open(_ url: URL, at index: Int? = nil) -> TabModel? {
         if let existing = existingTab(for: url) {
             activeTabID = existing.id
             return existing
         }
         do {
             let tab = TabModel(document: try Document.open(url))
-            append(tab, activate: true)
+            insert(tab, at: index, activate: true)
+            noteRecent(url)
             return tab
         } catch {
-            lastError = error.localizedDescription
+            alert = .message(error.localizedDescription)
             return nil
         }
     }
 
     /// Finder can hand over several files at once. They open in the order
     /// given, with the first becoming active (§9.5).
-    public func open(_ urls: [URL]) {
+    public func open(_ urls: [URL], at index: Int? = nil) {
+        var insertion = index
         var first: TabModel?
         for url in urls {
-            if let tab = open(url), first == nil { first = tab }
+            let count = tabs.count
+            guard let tab = open(url, at: insertion) else { continue }
+            if first == nil { first = tab }
+            // Only a newly created tab advances the drop position; an
+            // already-open file was merely focused.
+            if tabs.count > count, insertion != nil { insertion! += 1 }
         }
         if let first { activeTabID = first.id }
+    }
+
+    private func noteRecent(_ url: URL) {
+        NSDocumentController.shared.noteNewRecentDocumentURL(url)
+        recentDocuments = NSDocumentController.shared.recentDocumentURLs
+    }
+
+    public func clearRecentDocuments() {
+        NSDocumentController.shared.clearRecentDocuments(nil)
+        recentDocuments = NSDocumentController.shared.recentDocumentURLs
     }
 
     // MARK: - Creating
@@ -63,7 +128,7 @@ public final class Workspace {
         let document = Document()
         document.untitledName = nextUntitledName()
         let tab = TabModel(document: document)
-        append(tab, activate: true)
+        insert(tab, at: nil, activate: true)
         return tab
     }
 
@@ -76,16 +141,21 @@ public final class Workspace {
         return "Untitled \(n)"
     }
 
-    private func append(_ tab: TabModel, activate: Bool) {
-        tabs.append(tab)
+    private func insert(_ tab: TabModel, at index: Int?, activate: Bool) {
+        tabs.insert(tab, at: min(max(index ?? tabs.count, 0), tabs.count))
         if activate { activeTabID = tab.id }
     }
 
     // MARK: - Closing
 
+    /// Removes a tab without asking. Deliberately not `public`: every route a
+    /// user can reach goes through `DocumentActions.close`, which prompts
+    /// first. The strip's ✕ once called this directly and destroyed dirty
+    /// buffers silently while ⌘W prompted.
+    ///
     /// Closing the last tab empties the window rather than closing it — one
     /// window holds all session state (§9.6).
-    public func close(_ tab: TabModel) {
+    func removeDiscardingChanges(_ tab: TabModel) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         tabs.remove(at: index)
         guard activeTabID == tab.id else { return }
@@ -110,21 +180,26 @@ public final class Workspace {
         return clash
     }
 
+    @discardableResult
     public func save(_ tab: TabModel, to destination: URL? = nil) -> Bool {
         if let destination, let clash = tabBlockingSaveAs(of: tab, to: destination) {
-            lastError = "“\(url: destination)” is already open in the tab “\(clash.title)”."
+            alert = .pathAlreadyOpen(clash, destination)
             return false
         }
         do {
             try tab.document.save(to: destination)
+            if let url = tab.document.url { noteRecent(url) }
             return true
+        } catch TextFileError.notEncodable(let encoding) {
+            alert = .encodingCannotRepresent(tab, destination, encoding)
+            return false
         } catch {
-            lastError = error.localizedDescription
+            alert = .message(error.localizedDescription)
             return false
         }
     }
 
-    public func clearError() { lastError = nil }
+    public func clearAlert() { alert = nil }
 
     // MARK: - Tab navigation
 
@@ -141,6 +216,8 @@ public final class Workspace {
         activeTabID = tabs[next].id
     }
 
+    /// Drag-to-reorder (§9.3). `destination` is the slot the tab lands in,
+    /// counted before the tab is lifted out.
     public func move(from source: Int, to destination: Int) {
         guard tabs.indices.contains(source),
               destination >= 0, destination <= tabs.count
@@ -148,10 +225,12 @@ public final class Workspace {
         let tab = tabs.remove(at: source)
         tabs.insert(tab, at: destination > source ? destination - 1 : destination)
     }
-}
 
-private extension String.StringInterpolation {
-    mutating func appendInterpolation(url: URL) {
-        appendLiteral(url.lastPathComponent)
+    /// The keyboard route to the same reordering.
+    public func moveActiveTab(by offset: Int) {
+        guard let source = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        let destination = source + offset
+        guard tabs.indices.contains(destination) else { return }
+        move(from: source, to: destination > source ? destination + 1 : destination)
     }
 }

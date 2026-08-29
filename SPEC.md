@@ -180,12 +180,36 @@ Views read `Workspace` and `TabModel` via `@Environment`, shadowing with
 before the parser sees it.** Nothing custom is recovered from the AST
 afterwards; §3.3 only restores what this stage recorded.
 
-**Encoding and line endings.** Files are read as UTF-8. A file that fails to
-decode is retried with a detected encoding and opened with a banner naming it;
-content that is not decodable text is refused with a clear message rather than
-opened as mojibake. The original line-ending style (LF, CRLF or lone CR) and
-any BOM are recorded on the document and reproduced on save, so ⌘S never
-rewrites every line of a CRLF file. Everything downstream sees LF only.
+**Encoding.** A byte-order mark is read first and is conclusive. It has to be:
+a UTF-16 file whose text is ASCII is half NUL bytes, so any binary heuristic
+that runs *before* the BOM check refuses exactly the files it should open.
+Failing a BOM, the file is read as UTF-8, then retried with a detected encoding
+and opened with a banner naming it.
+
+> **A detection result is only accepted when it also looks like text.**
+> `NSString.stringEncoding(for:)` answers for any bytes at all — verified, 64
+> random bytes in 0x80–0xFF come back as windows-1251 with
+> `usedLossyConversion` false and not one replacement character. The lossy flag
+> is necessary and nowhere near sufficient. A result carrying control
+> characters, replacement characters, or no ASCII at all — no spaces, no line
+> breaks, no markdown punctuation, which no real document of any language
+> lacks — is refused as not decodable text rather than opened as mojibake.
+
+**Line endings.** The BOM and the original terminators are recorded on the
+document and reproduced on save, so ⌘S never rewrites every line of a CRLF
+file. **Terminators are recorded individually when they disagree.** A uniform
+file records its one style; a file with *mixed* terminators records the whole
+sequence and replays it, because normalising it on ⌘S would rewrite every line
+— the damage this recording exists to prevent, in the file where it is least
+expected. Lines typed after the recorded ones take the file's dominant style.
+Everything downstream sees LF only.
+
+**A write is lossless or it does not happen.** `allowLossyConversion: true`
+turns `café 😀` into `caf? ??` on the way to Latin-1, and an encode that fails
+outright must never be papered over with empty `Data` — that truncates the
+user's document to nothing and then clears its dirty flag. A character the
+recorded encoding cannot represent stops the save, leaves the file exactly as
+it was, and offers UTF-8 instead.
 
 **Block state is computed first.** Before any extraction, the line-oriented
 lexer of §5.2 runs once and labels each line with the block state it begins in:
@@ -1012,6 +1036,8 @@ parser:
 | `"` → `“ ”` inside code | markdown parses fine, but the code no longer runs once copied out |
 | `--` → `–` and `---` → `—` | `---` stops being a thematic break or a front-matter fence; `--flag` in a code block becomes `–flag` |
 | text replacement, autocorrect | arbitrary edits inside code blocks and identifiers |
+| smart insert/delete | a space is added or removed around a pasted word — inside `[label](url)`, a code span or a maths span, that is a syntax change |
+| automatic text completion | inserts a whole word into identifiers, link destinations and TeX |
 
 Dash substitution is the more dangerous of the two: it can silently destroy a
 front-matter fence, which §3.1 depends on finding.
@@ -1137,6 +1163,12 @@ optional polish. Recent Documents is the one exception — see §9.5.
 changes; closing a dirty tab prompts. The write reproduces the document's
 recorded encoding, BOM and line-ending style (§3.1), so saving a CRLF file does
 not rewrite every line of it.
+
+**⌘Q reviews every dirty tab in turn**, and a cancel anywhere cancels the quit.
+`NSSupportsSuddenTermination` and `NSSupportsAutomaticTermination` are both
+**off** for the same reason: either one lets the system end the process with
+unsaved buffers in memory and without calling `applicationShouldTerminate`.
+Both can be turned back on once the draft journal below exists.
 
 **Crash recovery.** Dirty buffers are journalled to `drafts/` 2 s after typing
 stops, keyed to the origin path. A clean save deletes the draft. On launch,
@@ -1411,10 +1443,12 @@ no block below it is replaced, only its `data-src-line` attribute updated.
 **Render ordering.** A slow render followed by a fast one must not morph the
 DOM backwards: assert the stale generation's result is dropped.
 
-**Encoding and line endings.** CRLF and lone-CR fixtures through the whole
-pipeline; a BOM; a UTF-16 file; a file that is not decodable text; and a
-round-trip assertion that opening and saving an unmodified CRLF file leaves the
-bytes byte-identical.
+**Encoding and line endings.** CRLF, lone-CR and *mixed*-terminator fixtures
+through the whole pipeline; a BOM; a UTF-16 file in both byte orders; a file
+that is not decodable text, including one with no NUL byte in it; an encode the
+recorded encoding cannot represent losslessly; and a round-trip assertion that
+opening and saving an unmodified file of each kind leaves the bytes
+byte-identical.
 
 **Inline extensions.** Maths delimiters against adversarial input: currency
 (`$5 and $10`), escaped `\$`, `&dollar;`, `$` inside code spans and fenced

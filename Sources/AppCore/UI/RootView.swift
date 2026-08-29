@@ -7,28 +7,48 @@ public struct RootView: View {
     public init() {}
 
     public var body: some View {
-        @Bindable var workspace = workspace
-
         VStack(spacing: 0) {
             TabBar()
             if let tab = workspace.activeTab {
+                // Deliberately not keyed by `tab.id`: that rebuilds the
+                // NSTextView and the WKWebView on every tab switch, losing the
+                // caret and both scroll positions — and M1's morph and M4's
+                // sync both need a web view that outlives the switch (§4.2).
                 DocumentPane(tab: tab)
-                    .id(tab.id)
             } else {
                 EmptyStateView()
             }
         }
         .frame(minWidth: 640, minHeight: 420)
+        .onDrop(of: FileDrop.types, isTargeted: nil) { providers in
+            FileDrop.accept(providers, in: workspace)
+        }
         .alert(
-            "Couldn’t complete that",
+            workspace.alert?.title ?? "",
             isPresented: Binding(
-                get: { workspace.lastError != nil },
-                set: { if !$0 { workspace.clearError() } }
-            )
-        ) {
-            Button("OK") { workspace.clearError() }
-        } message: {
-            Text(workspace.lastError ?? "")
+                get: { workspace.alert != nil },
+                set: { if !$0 { workspace.clearAlert() } }
+            ),
+            presenting: workspace.alert
+        ) { alert in
+            switch alert {
+            case .message:
+                Button("OK") { workspace.clearAlert() }
+            case .pathAlreadyOpen(let clash, _):
+                Button("Switch to Tab") {
+                    workspace.clearAlert()
+                    workspace.activeTabID = clash.id
+                }
+                Button("Cancel", role: .cancel) { workspace.clearAlert() }
+            case .encodingCannotRepresent(let tab, let destination, _):
+                Button("Save as UTF-8") {
+                    workspace.clearAlert()
+                    DocumentActions.saveAsUTF8(tab, to: destination, in: workspace)
+                }
+                Button("Cancel", role: .cancel) { workspace.clearAlert() }
+            }
+        } message: { alert in
+            Text(alert.detail)
         }
     }
 }
@@ -40,24 +60,29 @@ struct DocumentPane: View {
     @AppStorage("swapPanes") private var swapPanes = false
 
     var body: some View {
+        // `document.revision` is the dependency that makes typing visible:
+        // NSTextStorage is not observable, so reading `text` alone never
+        // re-runs this body (§2.4).
+        let revision = tab.document.revision
+
         HSplitView {
             if swapPanes {
                 source
-                preview
+                preview(revision: revision)
             } else {
-                preview
+                preview(revision: revision)
                 source
             }
         }
     }
 
-    private var preview: some View {
-        PreviewPane(text: tab.document.text)
+    private func preview(revision: Int) -> some View {
+        PreviewPane(tab: tab, revision: revision)
             .frame(minWidth: 240)
     }
 
     private var source: some View {
-        SourceEditor(document: tab.document)
+        SourceEditor(tab: tab)
             .frame(minWidth: 240)
     }
 }

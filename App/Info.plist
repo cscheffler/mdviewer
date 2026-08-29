@@ -68,9 +68,13 @@
 	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<!-- Both off until M6's draft journal exists: with unsaved buffers in
+	     memory, sudden termination lets the OS SIGKILL the app at logout and
+	     automatic termination lets it quit unasked — either way the work is
+	     gone, and applicationShouldTerminate never runs (SPEC.md 9.3). -->
 	<key>NSSupportsAutomaticTermination</key>
-	<true/>
+	<false/>
 	<key>NSSupportsSuddenTermination</key>
-	<true/>
+	<false/>
 </dict>
 </plist>

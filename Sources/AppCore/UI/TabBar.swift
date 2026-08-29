@@ -8,12 +8,12 @@ struct TabBar: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 0) {
-                ForEach(workspace.tabs) { tab in
-                    TabChip(tab: tab, isActive: tab.id == workspace.activeTabID)
+                ForEach(Array(workspace.tabs.enumerated()), id: \.element.id) { index, tab in
+                    TabChip(tab: tab, index: index, isActive: tab.id == workspace.activeTabID)
                         .onTapGesture { workspace.activeTabID = tab.id }
                 }
                 Button {
-                    workspace.newDocument()
+                    DocumentActions.newDocument(in: workspace)
                 } label: {
                     Image(systemName: "plus")
                         .frame(width: 28, height: 26)
@@ -26,23 +26,29 @@ struct TabBar: View {
         .frame(height: 30)
         .background(.bar)
         .overlay(alignment: .bottom) { Divider() }
+        // Files dropped past the last tab land at the end (§9.5).
+        .onDrop(of: FileDrop.types, isTargeted: nil) { providers in
+            FileDrop.accept(providers, at: workspace.tabs.count, in: workspace)
+        }
     }
 }
 
 private struct TabChip: View {
     @Environment(Workspace.self) private var workspace
     let tab: TabModel
+    let index: Int
     let isActive: Bool
     @State private var isHovering = false
+    @State private var isDropTarget = false
 
     var body: some View {
         HStack(spacing: 6) {
             Button {
-                workspace.close(tab)
+                // Through DocumentActions, never Workspace directly: this
+                // button once closed dirty documents without a prompt.
+                DocumentActions.close(tab, in: workspace)
             } label: {
-                Image(systemName: isHovering || tab.isDirty
-                      ? (isHovering ? "xmark.circle.fill" : "circle.fill")
-                      : "circle.fill")
+                Image(systemName: isHovering ? "xmark.circle.fill" : "circle.fill")
                     .font(.system(size: tab.isDirty && !isHovering ? 7 : 11))
                     .opacity(isHovering ? 0.8 : (tab.isDirty ? 0.7 : 0))
             }
@@ -60,7 +66,17 @@ private struct TabChip: View {
         .frame(minWidth: 96, maxWidth: 200)
         .background(isActive ? AnyShapeStyle(.selection.opacity(0.35)) : AnyShapeStyle(.clear))
         .overlay(alignment: .trailing) { Divider() }
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .frame(width: 2)
+                .foregroundStyle(.tint)
+                .opacity(isDropTarget ? 1 : 0)
+        }
         .contentShape(.rect)
         .onHover { isHovering = $0 }
+        .onDrag { NSItemProvider(object: tab.id.uuidString as NSString) }
+        .onDrop(of: TabDrop.types, isTargeted: $isDropTarget) { providers in
+            TabDrop.accept(providers, at: index, in: workspace)
+        }
     }
 }

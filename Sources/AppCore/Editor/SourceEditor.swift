@@ -3,16 +3,87 @@ import SwiftUI
 
 /// The source pane (§5). Plain text only, one monospace size, find bar on.
 struct SourceEditor: NSViewRepresentable {
-    let document: Document
+    @Environment(Workspace.self) private var workspace
+    let tab: TabModel
 
-    func makeCoordinator() -> Coordinator { Coordinator(document: document) }
+    func makeCoordinator() -> Coordinator { Coordinator(tab: tab) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSTextView.scrollableTextView()
-        guard let textView = scrollView.documentView as? NSTextView else { return scrollView }
+        let editor = Editor(document: tab.document)
+        editor.textView.delegate = context.coordinator
+        editor.textView.openFiles = { [workspace] urls in
+            DocumentActions.open(urls, in: workspace)
+        }
+        context.coordinator.editor = editor
+        return editor.scrollView
+    }
 
-        // The document's storage is the single source of truth (§2.4).
-        textView.textContentStorage?.textStorage = document.storage
+    /// One editor serves every tab: it is rebound rather than rebuilt, so the
+    /// caret and scroll position are carried on the `TabModel` (§2.4).
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        let coordinator = context.coordinator
+        guard let editor = coordinator.editor, coordinator.tab !== tab else { return }
+
+        coordinator.stashViewState(from: editor)
+        coordinator.tab = tab
+        editor.bind(to: tab.document, selection: tab.selectedRange)
+        coordinator.restoreScroll(in: editor)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var tab: TabModel
+        var editor: Editor?
+
+        init(tab: TabModel) { self.tab = tab }
+
+        /// Undo is the document's, not the window's (§2.4). Without this every
+        /// tab shares one manager and ⌘Z in one reverts an edit in another.
+        func undoManager(for view: NSTextView) -> UndoManager? {
+            tab.document.undoManager
+        }
+
+        func stashViewState(from editor: Editor) {
+            tab.selectedRange = editor.textView.selectedRange()
+            tab.editorScroll = Double(editor.scrollView.contentView.bounds.origin.y)
+        }
+
+        func restoreScroll(in editor: Editor) {
+            scroll(editor, to: tab.editorScroll)
+            // TextKit 2 lays out around the viewport, so the document view may
+            // still be growing when the scroll lands; repeat once it has.
+            let target = tab.editorScroll
+            Task { @MainActor in scroll(editor, to: target) }
+        }
+
+        private func scroll(_ editor: Editor, to y: Double) {
+            editor.scrollView.contentView.scroll(to: NSPoint(x: 0, y: y))
+            editor.scrollView.reflectScrolledClipView(editor.scrollView.contentView)
+        }
+    }
+}
+
+/// The TextKit stack, built explicitly around the document's storage rather
+/// than grafted onto a stock text view. Assigning
+/// `textContentStorage?.textStorage = document.storage` leaves a second
+/// `NSTextContentStorage` observing the same `NSTextStorage`, and typed
+/// characters then insert at a stale index — verified: with three editors bound
+/// to one document, typing "abcde" stored "edcba" (§2.4).
+@MainActor
+final class Editor {
+    let scrollView = NSScrollView()
+    let textView: EditorTextView
+    let layoutManager = NSTextLayoutManager()
+
+    init(document: Document) {
+        let container = NSTextContainer(
+            size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        )
+        container.widthTracksTextView = true
+        layoutManager.textContainer = container
+        document.attach(layoutManager)
+
+        textView = EditorTextView(frame: .zero, textContainer: container)
 
         // Plain text only. NSTextView defaults to rich text, so a paste from a
         // word processor would carry its fonts and sizes into the buffer and
@@ -24,6 +95,11 @@ struct SourceEditor: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
+        // These two edit the buffer with no model of markdown either (§8.4):
+        // smart insert/delete adds and removes spaces around pasted words, and
+        // completion can insert a whole word.
+        textView.smartInsertDeleteEnabled = false
+        textView.isAutomaticTextCompletionEnabled = false
 
         textView.usesFindBar = true
         textView.isIncrementalSearchingEnabled = true
@@ -31,28 +107,58 @@ struct SourceEditor: NSViewRepresentable {
         textView.isEditable = true
         textView.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         textView.textContainerInset = NSSize(width: 8, height: 10)
-        textView.delegate = context.coordinator
 
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                                  height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+
+        scrollView.documentView = textView
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
-        return scrollView
+
+        bind(to: document, selection: NSRange(location: 0, length: 0))
     }
 
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let textView = scrollView.documentView as? NSTextView else { return }
-        if textView.textContentStorage?.textStorage !== document.storage {
-            textView.textContentStorage?.textStorage = document.storage
-            context.coordinator.document = document
-        }
+    /// Shows another document. The caret is clamped as it is restored: the
+    /// live selection belongs to the document that just left, and carrying it
+    /// into a shorter one throws NSRangeException on the next keystroke.
+    func bind(to document: Document, selection: NSRange) {
+        document.attach(layoutManager)
+        let length = document.storage.length
+        let location = min(max(selection.location, 0), length)
+        textView.setSelectedRange(
+            NSRange(location: location, length: min(selection.length, length - location))
+        )
+    }
+}
+
+/// A dropped file belongs in a tab (§9.5). Left alone, the text view accepts
+/// the drag itself and pastes the path into the buffer.
+final class EditorTextView: NSTextView {
+    var openFiles: (@MainActor ([URL]) -> Void)?
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        fileURLs(in: sender).isEmpty ? super.draggingEntered(sender) : .copy
     }
 
-    @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        var document: Document
-        init(document: Document) { self.document = document }
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        fileURLs(in: sender).isEmpty ? super.draggingUpdated(sender) : .copy
+    }
 
-        func textDidChange(_ notification: Notification) {
-            document.noteEdited()
-        }
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let urls = fileURLs(in: sender)
+        guard !urls.isEmpty else { return super.performDragOperation(sender) }
+        openFiles?(urls)
+        return true
+    }
+
+    private func fileURLs(in sender: any NSDraggingInfo) -> [URL] {
+        sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] ?? []
     }
 }
