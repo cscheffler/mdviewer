@@ -28,6 +28,12 @@ public final class TabModel: Identifiable {
 
     @ObservationIgnored private var renderTask: Task<Void, Never>?
 
+    /// A test seam, awaited between the render and the hand-back. The ordering
+    /// race is invisible without it: with both renders returning immediately the
+    /// newer one always lands last anyway, so the generation guard could be
+    /// deleted and the test would still pass (§13).
+    @ObservationIgnored var renderDelay: @Sendable (Int) async -> Void = { _ in }
+
     public func isCurrent(generation: Int) -> Bool { generation == renderGeneration }
 
     /// Debounced by default (§4.2); `debounce: .zero` renders immediately, for
@@ -37,6 +43,7 @@ public final class TabModel: Identifiable {
         renderGeneration += 1
         let generation = renderGeneration
         let source = document.text
+        let delay = renderDelay
 
         renderTask = Task { [weak self] in
             if debounce > .zero {
@@ -48,6 +55,7 @@ public final class TabModel: Identifiable {
             let result = await Task.detached(priority: .userInitiated) {
                 MarkdownPipeline.render(source)
             }.value
+            await delay(generation)
 
             guard let self, self.isCurrent(generation: generation) else { return }
             self.rendered = result

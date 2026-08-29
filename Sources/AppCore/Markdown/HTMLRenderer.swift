@@ -1,7 +1,8 @@
 import Foundation
 
-/// Render tree to HTML (§3.4). Every block carries `data-src-line`, which is
-/// the scroll-sync anchor set (§7) and survives into the export.
+/// Render tree to HTML (§3.4). Every block carries `data-src-line` and
+/// `data-src-end`, which are the scroll-sync anchor set (§7) and survive into
+/// the export.
 struct HTMLRenderer {
     /// Top-level blocks are emitted separately so §4.2 can diff them by content
     /// hash. Nested blocks are inlined into their parent's fragment.
@@ -12,21 +13,23 @@ struct HTMLRenderer {
         }
     }
 
-    /// Hashes the fragment with every `data-src-line` attribute elided.
+    /// Hashes the fragment with every source-line attribute elided.
     ///
     /// Hashing the raw HTML would fold the line number into the key, so
     /// pressing Return would re-key every block below the caret — the whole
     /// document re-typeset the morph exists to prevent (§4.2). Lines are
     /// patched onto surviving nodes as a cheap attribute write instead.
     static func contentKey(_ html: String) -> String {
-        let marker = Array(" data-src-line=\"".utf8)
+        let markers = [Array(" data-src-line=\"".utf8), Array(" data-src-end=\"".utf8)]
         let bytes = Array(html.utf8)
         var kept: [UInt8] = []
         kept.reserveCapacity(bytes.count)
         var index = 0
         while index < bytes.count {
-            if index + marker.count <= bytes.count,
-               Array(bytes[index..<(index + marker.count)]) == marker {
+            if let marker = markers.first(where: { marker in
+                index + marker.count <= bytes.count
+                    && Array(bytes[index..<(index + marker.count)]) == marker
+            }) {
                 index += marker.count
                 while index < bytes.count, bytes[index] != UInt8(ascii: "\"") { index += 1 }
                 index += 1                      // closing quote
@@ -51,8 +54,14 @@ struct HTMLRenderer {
 
     // MARK: - Blocks
 
+    /// §3.4: every block element carries its start *and* end line. §7's
+    /// interpolation reads the extent, not just the anchor point.
+    static func anchor(_ lines: LineSpan) -> String {
+        " data-src-line=\"\(lines.start)\" data-src-end=\"\(lines.end)\""
+    }
+
     func fragment(_ block: Block) -> String {
-        let line = " data-src-line=\"\(block.line)\""
+        let line = Self.anchor(block.lines)
         switch block {
         case .heading(let level, let inlines, _):
             return "<h\(level)\(line)>\(render(inlines))</h\(level)>"
@@ -103,8 +112,11 @@ struct HTMLRenderer {
             return "<div class=\"math-display\"\(line)>\(escape(tex))</div>"
 
         case .footnoteDefinition(let id, let blocks, _):
+            // The id is what the reference's `#fn-…` link resolves to; the
+            // `data-footnote` mark is what §7.1's collector and M2's hoisting
+            // recognise the aside by.
             return """
-            <aside class="footnote" data-footnote="\(escape(id))"\(line)>\
+            <aside class="footnote" id="fn-\(escape(id))" data-footnote="\(escape(id))"\(line)>\
             \(blocks.map(fragment).joined())</aside>
             """
 
@@ -132,13 +144,13 @@ struct HTMLRenderer {
         case nil: ""
         }
         guard !box.isEmpty, let first = item.blocks.first,
-              case .paragraph(let inlines, let line) = first
+              case .paragraph(let inlines, let lines) = first
         else {
             return box + item.blocks.map { tight ? unwrapped($0) : fragment($0) }.joined()
         }
         let head = tight
             ? box + render(inlines)
-            : "<p data-src-line=\"\(line)\">\(box)\(render(inlines))</p>"
+            : "<p\(Self.anchor(lines))>\(box)\(render(inlines))</p>"
         let rest = item.blocks.dropFirst().map { tight ? unwrapped($0) : fragment($0) }.joined()
         return head + rest
     }

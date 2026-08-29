@@ -39,6 +39,7 @@ struct PreviewPane: NSViewRepresentable {
         private var isReady = false
         private var pending: [RenderedBlock]?
         private var lastKeys: [String] = []
+        private var lastLines: [Int] = []
         private var lastRevision: Int?
 
         /// True when this is a revision we have not scheduled a render for.
@@ -54,16 +55,50 @@ struct PreviewPane: NSViewRepresentable {
             pending = nil
         }
 
+        /// Crosses the bridge with the key and line of every block, but with
+        /// markup only for the blocks the page does not already hold.
+        ///
+        /// Interpolating every block's HTML into an `evaluateJavaScript` string
+        /// made the crossing O(document) on every keystroke — measured at 10k
+        /// lines with maths: a 730 KB payload and 70 ms of round trip, against
+        /// §12's 250 ms budget for the whole update.
         func apply(_ blocks: [RenderedBlock], force: Bool = false) {
             guard isReady else { pending = blocks; return }
-            let keys = blocks.map(\.key) + blocks.map { String($0.line) }
-            guard force || keys != lastKeys else { return }
-            lastKeys = keys
+            let keys = blocks.map(\.key)
+            let lines = blocks.map(\.line)
+            guard force || keys != lastKeys || lines != lastLines else { return }
 
-            guard let json = try? JSONEncoder().encode(blocks),
-                  let literal = String(data: json, encoding: .utf8)
-            else { return }
-            webView?.evaluateJavaScript("window.mdv.apply(\(literal))")
+            var have: [String: Int] = [:]
+            if !force { for key in lastKeys { have[key, default: 0] += 1 } }
+            var sent: [String: Int] = [:]
+            var html: [String: String] = [:]
+            for block in blocks {
+                sent[block.key, default: 0] += 1
+                if sent[block.key, default: 0] > have[block.key, default: 0] {
+                    html[block.key] = block.html
+                }
+            }
+            lastKeys = keys
+            lastLines = lines
+
+            let payload: [String: Any] = ["keys": keys, "lines": lines, "html": html]
+            webView?.callAsyncJavaScript(
+                "return window.mdv.apply(payload);",
+                arguments: ["payload": payload],
+                in: nil,
+                in: .page
+            ) { [weak self] result in
+                // A page that was reloaded under us holds none of the blocks we
+                // withheld markup for; re-send everything rather than leave a
+                // hole in the document.
+                guard case .success(let value) = result,
+                      let report = value as? [String: Any],
+                      let missing = report["missing"] as? Int, missing > 0
+                else { return }
+                self?.lastKeys = []
+                self?.lastLines = []
+                self?.apply(blocks, force: true)
+            }
         }
 
         /// Only the shell may load. Everything else is routed rather than

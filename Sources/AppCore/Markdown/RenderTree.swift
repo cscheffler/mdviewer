@@ -1,5 +1,20 @@
 import Foundation
 
+/// The source lines a block occupies, 1-indexed and inclusive.
+///
+/// Both ends are carried because §3.4 emits `data-src-line` *and*
+/// `data-src-end` on every block; §7's interpolation needs the extent, not just
+/// the start.
+public struct LineSpan: Sendable, Equatable {
+    public let start: Int
+    public let end: Int
+
+    public init(_ start: Int, _ end: Int) {
+        self.start = start
+        self.end = max(start, end)
+    }
+}
+
 /// The renderer walks this, not the AST.
 ///
 /// `Markup` carries an internal `_data` requirement, so no custom node type can
@@ -8,27 +23,29 @@ import Foundation
 /// maths and wiki-links representable at all, and it is `Sendable`, so unlike
 /// the AST it may cross the concurrency boundary of §3.6.
 public indirect enum Block: Sendable, Equatable {
-    case heading(level: Int, inlines: [Inline], line: Int)
-    case paragraph(inlines: [Inline], line: Int)
-    case codeBlock(language: String?, code: String, line: Int)
-    case list(ordered: Bool, start: Int, tight: Bool, items: [ListItem], line: Int)
-    case table(alignments: [ColumnAlignment], head: [[Inline]], rows: [[[Inline]]], line: Int)
-    case blockQuote(blocks: [Block], line: Int)
-    case callout(kind: CalloutKind, title: String?, collapsed: Bool?, blocks: [Block], line: Int)
-    case mathDisplay(tex: String, line: Int)
-    case footnoteDefinition(id: String, blocks: [Block], line: Int)
-    case thematicBreak(line: Int)
-    case htmlBlock(String, line: Int)
+    case heading(level: Int, inlines: [Inline], lines: LineSpan)
+    case paragraph(inlines: [Inline], lines: LineSpan)
+    case codeBlock(language: String?, code: String, lines: LineSpan)
+    case list(ordered: Bool, start: Int, tight: Bool, items: [ListItem], lines: LineSpan)
+    case table(alignments: [ColumnAlignment], head: [[Inline]], rows: [[[Inline]]], lines: LineSpan)
+    case blockQuote(blocks: [Block], lines: LineSpan)
+    case callout(kind: CalloutKind, title: String?, collapsed: Bool?, blocks: [Block], lines: LineSpan)
+    case mathDisplay(tex: String, lines: LineSpan)
+    case footnoteDefinition(id: String, blocks: [Block], lines: LineSpan)
+    case thematicBreak(lines: LineSpan)
+    case htmlBlock(String, lines: LineSpan)
 
-    public var line: Int {
+    public var lines: LineSpan {
         switch self {
-        case .heading(_, _, let l), .paragraph(_, let l), .codeBlock(_, _, let l),
-             .list(_, _, _, _, let l), .table(_, _, _, let l), .blockQuote(_, let l),
-             .callout(_, _, _, _, let l), .mathDisplay(_, let l),
-             .footnoteDefinition(_, _, let l), .thematicBreak(let l), .htmlBlock(_, let l):
-            l
+        case .heading(_, _, let s), .paragraph(_, let s), .codeBlock(_, _, let s),
+             .list(_, _, _, _, let s), .table(_, _, _, let s), .blockQuote(_, let s),
+             .callout(_, _, _, _, let s), .mathDisplay(_, let s),
+             .footnoteDefinition(_, _, let s), .thematicBreak(let s), .htmlBlock(_, let s):
+            s
         }
     }
+
+    public var line: Int { lines.start }
 }
 
 public struct ListItem: Sendable, Equatable {
@@ -66,17 +83,23 @@ public indirect enum Inline: Sendable, Equatable {
 public struct RenderResult: Sendable {
     public let html: String
     public let blocks: [RenderedBlock]
+    /// The render tree itself, which §3.6 has cross the boundary because M7's
+    /// export re-walks it rather than re-parsing, and §13 walks it for stray
+    /// filler bytes.
+    public let tree: [Block]
     public let frontMatter: [(key: String, value: String)]
     public let warnings: [String]
 
     public init(
         html: String,
         blocks: [RenderedBlock],
+        tree: [Block] = [],
         frontMatter: [(key: String, value: String)] = [],
         warnings: [String] = []
     ) {
         self.html = html
         self.blocks = blocks
+        self.tree = tree
         self.frontMatter = frontMatter
         self.warnings = warnings
     }

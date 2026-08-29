@@ -11,6 +11,11 @@ public enum BlockState: Equatable, Sendable {
     case frontMatter
     case fence(marker: Character, length: Int, indent: Int)
     case htmlBlock
+    /// Four spaces (or a tab) past the enclosing container's content column.
+    /// Without this state the preprocessor fills placeholders into indented
+    /// code — the filler reaches the HTML, and every later span on the page
+    /// takes the wrong payload (§3.1).
+    case indentedCode
 
     public var isNone: Bool { self == .none }
 }
@@ -28,62 +33,198 @@ public struct SourceLine: Sendable {
 }
 
 public enum LineScanner {
-    /// Splits on LF — everything downstream of loading sees LF only (§3.1) —
-    /// and labels each line with the block state it begins in.
+    /// Splits on LF, CRLF and a lone CR — cmark breaks on all three, and only
+    /// text that came through `TextFile` has been normalised; pasted text and
+    /// `Document.text` have not — then labels each line with the block state it
+    /// begins in.
     public static func scan(_ text: String) -> [SourceLine] {
-        let bytes = Array(text.utf8)
-        var lines: [SourceLine] = []
-        var start = 0
-        var raw: [(Range<Int>, String)] = []
+        let raw = split(text)
+        let frontMatterEnd = frontMatterClose(raw.map(\.text))
 
-        for index in 0...bytes.count where index == bytes.count || bytes[index] == 0x0A {
-            let range = start..<index
-            raw.append((range, String(decoding: bytes[range], as: UTF8.self)))
-            start = index + 1
-            if index == bytes.count { break }
-        }
-        // A trailing newline yields a final empty line. It is kept, so that
-        // rejoining the lines reproduces the source byte for byte; cmark
-        // ignores it.
+        var lines: [SourceLine] = []
+        lines.reserveCapacity(raw.count)
 
         var state = BlockState.none
-        var awaitingFrontMatterClose = false
+        // The content column of each open list item, outermost first. Indented
+        // code inside a list begins four columns past the *item's* content, not
+        // past the margin; without this every indented list continuation would
+        // be mislabelled as code and skipped by every extraction step.
+        var listIndents: [Int] = []
+        // Indented code cannot interrupt a paragraph: an indented line beneath
+        // one is a lazy continuation.
+        var paragraphOpen = false
 
         for (offset, entry) in raw.enumerated() {
             let number = offset + 1
-            let text = entry.1
-            let entryState = state
-            lines.append(SourceLine(number: number, byteRange: entry.0, text: text, state: entryState))
+            let text = entry.text
+            let blank = isBlank(text)
+            let indent = indentWidth(text)
 
-            // Front matter can only open on line 1, and only as exactly "---".
-            if number == 1, text == "---" {
-                state = .frontMatter
-                awaitingFrontMatterClose = true
-                continue
-            }
-            if awaitingFrontMatterClose {
-                if text == "---" || text == "..." {
-                    state = .none
-                    awaitingFrontMatterClose = false
-                }
-                continue
+            func emit(_ state: BlockState) {
+                lines.append(
+                    SourceLine(number: number, byteRange: entry.range, text: text, state: state)
+                )
             }
 
+            // Front matter is decided up front, for the whole block or not at
+            // all: latching the state on an opening `---` that never closes
+            // disables every extraction step for the rest of the file (§13).
+            if let close = frontMatterEnd, number <= close {
+                emit(.frontMatter)
+                state = .none
+                paragraphOpen = false
+                continue
+            }
+
+            var entryState = state
             switch entryState {
             case .fence(let marker, let length, _):
+                emit(entryState)
                 if closesFence(text, marker: marker, length: length) { state = .none }
+                paragraphOpen = false
+                continue
+
             case .htmlBlock:
-                if text.trimmingCharacters(in: .whitespaces).isEmpty { state = .none }
-            case .none, .frontMatter:
-                if let opened = opensFence(text) {
-                    state = opened
-                } else if opensHTMLBlock(text) {
-                    state = .htmlBlock
+                emit(entryState)
+                if blank { state = .none }
+                paragraphOpen = false
+                continue
+
+            case .indentedCode:
+                // Closed by the first non-blank line that is not indented far
+                // enough; blank lines stay inside the block.
+                guard !blank, indent < (listIndents.last ?? 0) + 4 else {
+                    emit(.indentedCode)
+                    paragraphOpen = false
+                    continue
                 }
+                state = .none
+                entryState = .none
+
+            case .none, .frontMatter:
+                break
+            }
+
+            if blank {
+                emit(.none)
+                paragraphOpen = false
+                continue
+            }
+
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            let thematicBreak = isThematicBreak(trimmed)
+
+            // Close any list item this line has outdented past, so the code
+            // threshold below is measured against the container we are in.
+            while let innermost = listIndents.last, indent < innermost {
+                listIndents.removeLast()
+            }
+
+            if indent >= (listIndents.last ?? 0) + 4, !paragraphOpen {
+                state = .indentedCode
+                emit(.indentedCode)
+                continue
+            }
+
+            emit(.none)
+
+            if !thematicBreak, let content = listItemContentIndent(text, indent: indent) {
+                listIndents.append(content)
+            }
+
+            if let opened = opensFence(text) {
+                state = opened
+                paragraphOpen = false
+            } else if opensHTMLBlock(text, interruptingParagraph: paragraphOpen) {
+                state = .htmlBlock
+                paragraphOpen = false
+            } else {
+                paragraphOpen = opensParagraph(text, trimmed: trimmed, thematicBreak: thematicBreak)
             }
         }
         return lines
     }
+
+    // MARK: - Lines
+
+    /// Byte ranges exclude the terminator, and CRLF counts as one.
+    static func split(_ text: String) -> [(range: Range<Int>, text: String)] {
+        let bytes = Array(text.utf8)
+        var out: [(range: Range<Int>, text: String)] = []
+        var start = 0
+        var index = 0
+        while true {
+            if index == bytes.count {
+                out.append((start..<index, String(decoding: bytes[start..<index], as: UTF8.self)))
+                break
+            }
+            let byte = bytes[index]
+            if byte == 0x0A || byte == 0x0D {
+                out.append((start..<index, String(decoding: bytes[start..<index], as: UTF8.self)))
+                if byte == 0x0D, index + 1 < bytes.count, bytes[index + 1] == 0x0A { index += 1 }
+                index += 1
+                start = index
+                continue
+            }
+            index += 1
+        }
+        // A trailing newline yields a final empty line. It is kept, so that
+        // rejoining the lines reproduces the source byte for byte; cmark
+        // ignores it.
+        return out
+    }
+
+    static func isBlank(_ text: String) -> Bool {
+        text.allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    /// Tabs advance to the next multiple of four, as CommonMark requires.
+    static func indentWidth(_ text: String) -> Int {
+        var width = 0
+        for character in text {
+            if character == " " { width += 1 }
+            else if character == "\t" { width += 4 - (width % 4) }
+            else { break }
+        }
+        return width
+    }
+
+    // MARK: - Front matter
+
+    /// How far a leading `---` may be trusted to be front matter. Beyond this
+    /// the scan gives up rather than swallowing the document.
+    static let frontMatterScanLimit = 200
+
+    /// The 1-indexed closing line of a *valid* front-matter block, or nil.
+    ///
+    /// Validated, not assumed: `---` is also a thematic break, and claiming the
+    /// block on the opening fence alone deletes everything up to the next `---`
+    /// in the file — verified, and named in §13.
+    static func frontMatterClose(_ texts: [String]) -> Int? {
+        guard texts.first == "---" else { return nil }
+        var close: Int?
+        var number = 2
+        while number <= min(texts.count, frontMatterScanLimit) {
+            if texts[number - 1] == "---" || texts[number - 1] == "..." { close = number; break }
+            number += 1
+        }
+        guard let close else { return nil }
+        for number in 2..<close where !looksLikeFrontMatter(texts[number - 1]) { return nil }
+        return close
+    }
+
+    /// A key/value pair, an indented or list continuation of one, a comment, or
+    /// a blank line. Prose is not front matter.
+    static func looksLikeFrontMatter(_ line: String) -> Bool {
+        if isBlank(line) { return true }
+        if line.hasPrefix(" ") || line.hasPrefix("\t") { return true }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("#") || trimmed.hasPrefix("- ") || trimmed == "-" { return true }
+        guard let colon = trimmed.firstIndex(of: ":") else { return false }
+        return colon != trimmed.startIndex
+    }
+
+    // MARK: - Openers
 
     /// Up to three spaces of indent, then three or more backticks or tildes.
     static func opensFence(_ line: String) -> BlockState? {
@@ -104,12 +245,98 @@ public enum LineScanner {
         return trimmed.count >= length
     }
 
-    /// A pragmatic subset of CommonMark's HTML-block rules: enough to stop the
-    /// preprocessor extracting from inside raw HTML.
-    static func opensHTMLBlock(_ line: String) -> Bool {
-        let trimmed = line.drop { $0 == " " }
-        guard trimmed.first == "<" else { return false }
-        let name = trimmed.dropFirst().prefix { $0.isLetter || $0.isNumber || $0 == "/" || $0 == "!" }
-        return !name.isEmpty
+    static func isThematicBreak(_ trimmed: String) -> Bool {
+        guard let marker = trimmed.first, marker == "-" || marker == "*" || marker == "_"
+        else { return false }
+        let stripped = trimmed.filter { $0 != " " && $0 != "\t" }
+        return stripped.count >= 3 && stripped.allSatisfy { $0 == marker }
     }
+
+    /// The content column of a list item started on this line, if any.
+    static func listItemContentIndent(_ line: String, indent: Int) -> Int? {
+        let rest = line.drop { $0 == " " || $0 == "\t" }
+        guard let first = rest.first else { return nil }
+        var markerLength = 0
+        if first == "-" || first == "+" || first == "*" {
+            markerLength = 1
+        } else if first.isASCII, first.isNumber {
+            let digits = rest.prefix { $0.isASCII && $0.isNumber }
+            guard digits.count <= 9,
+                  let delimiter = rest.dropFirst(digits.count).first,
+                  delimiter == "." || delimiter == ")"
+            else { return nil }
+            markerLength = digits.count + 1
+        } else {
+            return nil
+        }
+        let after = rest.dropFirst(markerLength)
+        guard after.isEmpty || after.first == " " || after.first == "\t" else { return nil }
+        let spaces = after.prefix { $0 == " " }.count
+        // Content more than four columns past the marker is code inside an
+        // otherwise empty item, so the item's own content column is marker + 1.
+        return indent + markerLength + (spaces == 0 || spaces > 4 ? 1 : spaces)
+    }
+
+    /// Whether this line leaves a paragraph open on the next one.
+    static func opensParagraph(_ line: String, trimmed: String, thematicBreak: Bool) -> Bool {
+        if trimmed.isEmpty || thematicBreak { return false }
+        if trimmed.hasPrefix("#") { return false }
+        if listItemContentIndent(line, indent: indentWidth(line)) != nil {
+            // An item with content on its line carries a paragraph that a
+            // following indented line lazily continues; an empty one does not.
+            var afterMarker = Substring(trimmed)
+            afterMarker = afterMarker.drop { $0 == "-" || $0 == "+" || $0 == "*" }
+            afterMarker = afterMarker.drop { $0.isASCII && $0.isNumber }
+            afterMarker = afterMarker.drop { $0 == "." || $0 == ")" }
+            return !isBlank(String(afterMarker))
+        }
+        return true
+    }
+
+    /// CommonMark's HTML block openers, narrowed to the forms that matter here.
+    ///
+    /// Type 7 — any complete tag — is the dangerous one: matching a bare `<name`
+    /// prefix turns a paragraph beginning `<kbd>…` into an HTML block and
+    /// silences every extraction step down to the next blank line. It therefore
+    /// requires the tag to stand alone on its line, and cannot interrupt a
+    /// paragraph.
+    static func opensHTMLBlock(_ line: String, interruptingParagraph: Bool) -> Bool {
+        let trimmed = line.drop { $0 == " " || $0 == "\t" }
+        guard trimmed.first == "<" else { return false }
+        let body = trimmed.dropFirst()
+
+        // Types 2–5: comments, processing instructions, declarations, CDATA.
+        if body.hasPrefix("!--") || body.hasPrefix("?") || body.hasPrefix("![CDATA[") { return true }
+        if let second = body.first, second == "!" { return true }
+
+        let closing = body.first == "/"
+        let name = String(body.drop { $0 == "/" }.prefix { $0.isLetter || $0.isNumber || $0 == "-" })
+        guard !name.isEmpty else { return false }
+        let lowered = name.lowercased()
+        let after = body.drop { $0 == "/" }.dropFirst(name.count)
+        let delimited = after.isEmpty || after.first == " " || after.first == "\t"
+            || after.first == ">" || after.hasPrefix("/>")
+
+        // Types 1 and 6: a known raw-text or block-level tag name.
+        if delimited, Self.rawTextTags.contains(lowered) || Self.blockTags.contains(lowered) {
+            return true
+        }
+        // Type 7: a complete tag, alone on its line, not interrupting a paragraph.
+        guard !interruptingParagraph, delimited else { return false }
+        guard let close = after.firstIndex(of: ">") else { return false }
+        if closing, !after[..<close].allSatisfy({ $0 == " " || $0 == "\t" }) { return false }
+        return after[after.index(after: close)...].allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    private static let rawTextTags: Set<String> = ["pre", "script", "style", "textarea"]
+
+    private static let blockTags: Set<String> = [
+        "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption",
+        "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt",
+        "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2",
+        "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link",
+        "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param",
+        "search", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title",
+        "tr", "track", "ul",
+    ]
 }

@@ -3,77 +3,157 @@ import Markdown
 
 /// Lowers swift-markdown's AST into the render tree (§3.3).
 ///
-/// Placeholders are recovered by scanning for filler runs in document order,
-/// not by mapping source offsets onto `Text.string`: cmark decodes escapes and
-/// entities before a `Text` node exists, so its string is shorter than the
-/// source it came from and a source offset cannot index it. The filler byte
-/// survives decoding untouched, which makes the run itself the anchor.
+/// Each recorded span is matched by the source range of the node that contains
+/// it, never by the position of a filler run in the document: two adjacent
+/// spans would be indistinguishable, and a span stranded on a line cmark
+/// swallowed would shunt every later span onto the wrong placeholder. Within
+/// one node the runs and the node's own spans are paired in order — cmark
+/// decodes escapes and entities before a `Text` node exists, so a source offset
+/// cannot index further into `Text.string` than its range.
 struct Lowering {
     private let spans: [InlineSpan]
     private let definitions: [FootnoteDefinition]
-    private var spanIndex = 0
-    private var footnoteNumbers: [String: Int] = [:]
-    private(set) var warnings: [String] = []
+    private let displayMath: [Int: DisplayMathBlock]      // keyed by opening line
+    private let blankLines: Set<Int>
+    /// Added to every emitted line, so a footnote body parsed as its own
+    /// sub-document reports the lines it occupies in the real file (§3.3).
+    private let lineOffset: Int
 
-    init(spans: [InlineSpan], definitions: [FootnoteDefinition]) {
-        // A span with an empty interior leaves no filler run to find, which
-        // would desynchronise the queue below.
-        self.spans = spans.filter { !$0.interior.isEmpty }
-        self.definitions = definitions
+    private var spanIndex = 0
+    private(set) var footnoteNumbers: [String: Int] = [:]
+    private(set) var warnings: [String] = []
+    /// `(index of the top-level block holding the first reference, id)` — the
+    /// `afterBlock` position every footnote is emitted at (§3.5).
+    private(set) var footnotePositions: [(block: Int, id: String)] = []
+    private var topLevelIndex = 0
+
+    init(
+        _ preprocessed: PreprocessResult,
+        definitions: [FootnoteDefinition]? = nil,
+        lineOffset: Int = 0,
+        footnoteNumbers: [String: Int] = [:]
+    ) {
+        // A span with an empty interior leaves no filler run to pair with.
+        self.spans = preprocessed.inlineSpans.filter { !$0.interior.isEmpty }
+        self.definitions = definitions ?? preprocessed.footnoteDefinitions
+        self.displayMath = Dictionary(
+            preprocessed.displayMath.map { ($0.startLine, $0) }, uniquingKeysWith: { first, _ in first }
+        )
+        self.blankLines = preprocessed.blankLines
+        self.lineOffset = lineOffset
+        self.footnoteNumbers = footnoteNumbers
     }
 
     mutating func lower(_ document: Markdown.Document) -> [Block] {
-        document.children.compactMap { lowerBlock($0) }
+        var blocks: [Block] = []
+        for child in document.children {
+            topLevelIndex = blocks.count
+            if let block = lowerBlock(child) { blocks.append(block) }
+        }
+        return blocks
     }
 
     // MARK: - Blocks
 
     private mutating func lowerBlock(_ markup: Markup) -> Block? {
-        let line = markup.range?.lowerBound.line ?? 0
         switch markup {
         case let heading as Markdown.Heading:
-            return .heading(level: heading.level, inlines: lowerInlines(heading), line: line)
+            return .heading(level: heading.level, inlines: lowerInlines(heading),
+                            lines: span(markup))
 
         case let paragraph as Markdown.Paragraph:
-            return .paragraph(inlines: lowerInlines(paragraph), line: line)
+            return lowerParagraph(paragraph)
 
         case let code as Markdown.CodeBlock:
             let language = code.language.flatMap { $0.isEmpty ? nil : $0 }
-            return .codeBlock(language: language, code: code.code, line: line)
+            return .codeBlock(language: language, code: code.code, lines: span(markup))
 
         case let list as Markdown.UnorderedList:
             return .list(ordered: false, start: 1, tight: isTight(list),
-                         items: lowerItems(Array(list.listItems)), line: line)
+                         items: lowerItems(Array(list.listItems)), lines: span(markup))
 
         case let list as Markdown.OrderedList:
             return .list(ordered: true, start: Int(list.startIndex), tight: isTight(list),
-                         items: lowerItems(Array(list.listItems)), line: line)
+                         items: lowerItems(Array(list.listItems)), lines: span(markup))
 
         case let quote as Markdown.BlockQuote:
-            return .blockQuote(blocks: quote.children.compactMap { lowerBlock($0) }, line: line)
+            return .blockQuote(blocks: quote.children.compactMap { lowerBlock($0) },
+                               lines: span(markup))
 
         case let table as Markdown.Table:
-            return lowerTable(table, line: line)
+            return lowerTable(table, lines: span(markup))
 
         case is Markdown.ThematicBreak:
-            return .thematicBreak(line: line)
+            return .thematicBreak(lines: span(markup))
 
         case let html as Markdown.HTMLBlock:
-            return .htmlBlock(html.rawHTML, line: line)
+            return .htmlBlock(html.rawHTML, lines: span(markup))
 
         default:
             // Anything unhandled still contributes its text rather than vanishing.
             if let container = markup as? BlockMarkup {
                 let children = container.children.compactMap { lowerBlock($0) }
-                return children.isEmpty ? nil : .blockQuote(blocks: children, line: line)
+                return children.isEmpty ? nil : .blockQuote(blocks: children, lines: span(markup))
             }
             return nil
         }
     }
 
-    /// A list is tight when no item contains more than one block-level child.
-    private func isTight(_ list: some ListItemContainer) -> Bool {
-        list.listItems.allSatisfy { $0.childCount <= 1 }
+    /// A display span alone in its paragraph is a block, not an inline: §3.4
+    /// emits `<div class="math-display">` for it, and M2's KaTeX needs the
+    /// distinction to typeset it in display style.
+    private mutating func lowerParagraph(_ paragraph: Markdown.Paragraph) -> Block {
+        let lines = span(paragraph)
+        if let start = paragraph.range?.lowerBound.line, let block = displayMath[start] {
+            // The multi-line form: everything but the opening delimiter was
+            // blanked, so the paragraph is the placeholder for the whole block.
+            _ = lowerInlines(paragraph)
+            return .mathDisplay(
+                tex: block.tex,
+                lines: LineSpan(block.startLine + lineOffset, block.endLine + lineOffset)
+            )
+        }
+        let candidates = peekSpans(in: paragraph.range)
+        let inlines = lowerInlines(paragraph)
+        if candidates.count == 1, candidates[0].kind == .mathDisplay,
+           let tex = soleMath(inlines) {
+            return .mathDisplay(tex: tex, lines: lines)
+        }
+        return .paragraph(inlines: inlines, lines: lines)
+    }
+
+    private func soleMath(_ inlines: [Inline]) -> String? {
+        var tex: String?
+        for inline in inlines {
+            switch inline {
+            case .mathInline(let found) where tex == nil: tex = found
+            case .text(let text) where text.trimmingCharacters(in: .whitespaces).isEmpty: continue
+            case .softBreak: continue
+            default: return nil
+            }
+        }
+        return tex
+    }
+
+    /// swift-markdown exposes no looseness flag, and child counts answer the
+    /// wrong question — `- a\n  - b` has two children per item and is tight,
+    /// `- a\n\n- b` has one and is loose. Looseness is a property of the source:
+    /// a blank line inside the list, between two items or between an item's own
+    /// blocks (§3.3).
+    private func isTight(_ list: Markup) -> Bool {
+        guard let range = list.range else { return true }
+        let start = range.lowerBound.line
+        let end = min(range.upperBound.line, lastContentLine(list))
+        guard end > start + 1 else { return true }
+        for line in (start + 1)..<end where blankLines.contains(line) { return false }
+        return true
+    }
+
+    /// The list's range runs to wherever the next block begins, which can be
+    /// several blank lines below its last item.
+    private func lastContentLine(_ markup: Markup) -> Int {
+        if let last = Array(markup.children).last { return lastContentLine(last) }
+        return markup.range?.upperBound.line ?? 0
     }
 
     private mutating func lowerItems(_ items: [Markdown.ListItem]) -> [ListItem] {
@@ -87,7 +167,7 @@ struct Lowering {
         }
     }
 
-    private mutating func lowerTable(_ table: Markdown.Table, line: Int) -> Block {
+    private mutating func lowerTable(_ table: Markdown.Table, lines: LineSpan) -> Block {
         let alignments = table.columnAlignments.map { alignment -> ColumnAlignment in
             switch alignment {
             case .left: .left
@@ -98,7 +178,17 @@ struct Lowering {
         }
         let head = Array(table.head.cells).map { lowerInlines($0) }
         let rows = Array(table.body.rows).map { row in Array(row.cells).map { lowerInlines($0) } }
-        return .table(alignments: alignments, head: head, rows: rows, line: line)
+        return .table(alignments: alignments, head: head, rows: rows, lines: lines)
+    }
+
+    /// cmark's upper bound is exclusive: a block that ends with its last line
+    /// reports the *next* line at column 1.
+    private func span(_ markup: Markup) -> LineSpan {
+        guard let range = markup.range else { return LineSpan(lineOffset, lineOffset) }
+        let start = range.lowerBound.line
+        var end = range.upperBound.line
+        if range.upperBound.column <= 1, end > start { end -= 1 }
+        return LineSpan(start + lineOffset, end + lineOffset)
     }
 
     // MARK: - Inlines
@@ -109,7 +199,8 @@ struct Lowering {
 
     private mutating func lowerInline(_ markup: Markup) -> [Inline] {
         switch markup {
-        case let text as Markdown.Text:      return restorePlaceholders(in: text.string)
+        case let text as Markdown.Text:
+            return restorePlaceholders(in: text.string, spans: takeSpans(in: text.range))
         case let emphasis as Markdown.Emphasis:      return [.emphasis(lowerInlines(emphasis))]
         case let strong as Markdown.Strong:          return [.strong(lowerInlines(strong))]
         case let strike as Markdown.Strikethrough:   return [.strikethrough(lowerInlines(strike))]
@@ -129,24 +220,35 @@ struct Lowering {
         }
     }
 
-    /// Splits a decoded string on filler runs, consuming recorded spans in
-    /// document order and re-expanding each to include its literal delimiters.
-    private mutating func restorePlaceholders(in string: String) -> [Inline] {
+    /// Splits a decoded string on filler runs and re-expands each to include the
+    /// literal delimiters that were kept around it.
+    private mutating func restorePlaceholders(in string: String, spans taken: [InlineSpan]) -> [Inline] {
         let bytes = Array(string.utf8)
         guard bytes.contains(Preprocessor.filler) else { return [.text(string)] }
 
         var result: [Inline] = []
         var literalStart = 0
         var index = 0
+        var next = 0
 
         while index < bytes.count {
             guard bytes[index] == Preprocessor.filler else { index += 1; continue }
             var runEnd = index
             while runEnd < bytes.count, bytes[runEnd] == Preprocessor.filler { runEnd += 1 }
 
-            guard spanIndex < spans.count else { index = runEnd; continue }
-            let span = spans[spanIndex]
-            spanIndex += 1
+            guard next < taken.count else {
+                // A run this node has no span for. Dropping the filler is the
+                // one thing that must happen: a 0x11 byte reaching §3.4 is a
+                // recovery bug, and §13 walks the tree for one.
+                if index > literalStart {
+                    result.append(.text(String(decoding: bytes[literalStart..<index], as: UTF8.self)))
+                }
+                literalStart = runEnd
+                index = runEnd
+                continue
+            }
+            let span = taken[next]
+            next += 1
 
             let open = span.interior.lowerBound - span.columns.lowerBound
             let close = span.columns.upperBound - span.interior.upperBound
@@ -180,9 +282,46 @@ struct Lowering {
                 return .text("[^\(id)]")
             }
             // Numbering is by order of first appearance (§3.3).
-            let number = footnoteNumbers[id] ?? (footnoteNumbers.count + 1)
+            if let number = footnoteNumbers[id] { return .footnoteReference(id: id, number: number) }
+            let number = footnoteNumbers.count + 1
             footnoteNumbers[id] = number
+            footnotePositions.append((block: topLevelIndex, id: id))
             return .footnoteReference(id: id, number: number)
         }
+    }
+
+    // MARK: - Span lookup
+
+    /// Consumes the spans that begin inside `range`, discarding any left behind
+    /// by an earlier node — their line was swallowed by a construct that
+    /// produced no `Text` at all.
+    private mutating func takeSpans(in range: SourceRange?) -> [InlineSpan] {
+        guard let range else { return [] }
+        while spanIndex < spans.count, precedes(spans[spanIndex], range.lowerBound) {
+            spanIndex += 1
+        }
+        var taken: [InlineSpan] = []
+        while spanIndex < spans.count, precedes(spans[spanIndex], range.upperBound) {
+            taken.append(spans[spanIndex])
+            spanIndex += 1
+        }
+        return taken
+    }
+
+    private func peekSpans(in range: SourceRange?) -> [InlineSpan] {
+        guard let range else { return [] }
+        var index = spanIndex
+        while index < spans.count, precedes(spans[index], range.lowerBound) { index += 1 }
+        var found: [InlineSpan] = []
+        while index < spans.count, precedes(spans[index], range.upperBound) {
+            found.append(spans[index])
+            index += 1
+        }
+        return found
+    }
+
+    /// Columns are 1-indexed in cmark and 0-indexed in `InlineSpan`.
+    private func precedes(_ span: InlineSpan, _ location: SourceLocation) -> Bool {
+        (span.line, span.columns.lowerBound + 1) < (location.line, location.column)
     }
 }
