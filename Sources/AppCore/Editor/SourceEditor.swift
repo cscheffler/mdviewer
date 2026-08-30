@@ -70,7 +70,7 @@ struct SourceEditor: NSViewRepresentable {
 /// characters then insert at a stale index — verified: with three editors bound
 /// to one document, typing "abcde" stored "edcba" (§2.4).
 @MainActor
-final class Editor {
+final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
     let scrollView = NSScrollView()
     let textView: EditorTextView
     let layoutManager = NSTextLayoutManager()
@@ -102,15 +102,48 @@ final class Editor {
                               range: NSRange(location: 0, length: storage.length))
     }
 
+    /// The document currently on screen. Weak: `Document` owns the storage
+    /// whose delegate this is, so a strong reference would be a cycle.
+    private weak var boundDocument: Document?
+
+    /// What the tokenizer must repaint synchronously; everything past it
+    /// settles across later run-loop turns (§5.2).
+    var visibleCharacterRange: NSRange {
+        guard let content = boundDocument?.contentStorage,
+              let viewport = layoutManager.textViewportLayoutController.viewportRange
+        else { return NSRange(location: 0, length: 0) }
+        let origin = content.documentRange.location
+        let start = content.offset(from: origin, to: viewport.location)
+        let end = content.offset(from: origin, to: viewport.endLocation)
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    /// Highlighting runs here rather than from a notification: this is the
+    /// documented point at which attributes may be applied, and it is already
+    /// inside the storage's transaction. Attribute-only edits post
+    /// `.editedAttributes`, so the guard also stops this re-entering itself.
+    func textStorage(
+        _ storage: NSTextStorage,
+        didProcessEditing edited: NSTextStorageEditActions,
+        range: NSRange,
+        changeInLength delta: Int
+    ) {
+        guard edited.contains(.editedCharacters), let document = boundDocument,
+              document.storage === storage
+        else { return }
+        document.highlighter.edited(storage, range: range, visible: visibleCharacterRange)
+    }
+
     init(document: Document) {
         let container = NSTextContainer(
             size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         )
         container.widthTracksTextView = true
+        textView = EditorTextView(frame: .zero, textContainer: container)
+        super.init()
+
         layoutManager.textContainer = container
         document.attach(layoutManager)
-
-        textView = EditorTextView(frame: .zero, textContainer: container)
 
         // Plain text only. NSTextView defaults to rich text, so a paste from a
         // word processor would carry its fonts and sizes into the buffer and
@@ -159,7 +192,11 @@ final class Editor {
     /// into a shorter one throws NSRangeException on the next keystroke.
     func bind(to document: Document, selection: NSRange) {
         document.attach(layoutManager)
-        Editor.applyBaseAttributes(to: document.storage)
+        // M3 replaces the flat base pass with the tokenizer (§5.1); base
+        // attributes remain the floor it layers over.
+        boundDocument = document
+        document.storage.delegate = self
+        document.highlighter.rebuild(document.storage, visible: visibleCharacterRange)
         let length = document.storage.length
         let location = min(max(selection.location, 0), length)
         textView.setSelectedRange(

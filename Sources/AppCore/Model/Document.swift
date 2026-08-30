@@ -39,6 +39,10 @@ public final class Document {
     /// manager to this one instead (§2.4).
     @ObservationIgnored let contentStorage = NSTextContentStorage()
 
+    /// Per document, not per editor: one editor serves every tab (§2.4), so a
+    /// cache living on the editor would be thrown away on every switch.
+    @ObservationIgnored let highlighter = SourceHighlighter()
+
     /// Undo belongs to the document, not the window (§2.4). Left to the text
     /// view, every tab shares the window's manager and ⌘Z in one tab reverts
     /// another tab's edit invisibly.

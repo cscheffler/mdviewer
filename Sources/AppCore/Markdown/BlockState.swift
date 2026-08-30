@@ -37,112 +37,118 @@ public enum LineScanner {
     /// text that came through `TextFile` has been normalised; pasted text and
     /// `Document.text` have not — then labels each line with the block state it
     /// begins in.
+    /// Everything the scanner carries from one line to the next.
+    ///
+    /// `BlockState` alone is not enough: two lines can share a block state and
+    /// still differ in open list containers or whether a paragraph is open, and
+    /// §5.2's "re-scan until the state matches" is only sound if the comparison
+    /// covers all of it.
+    public struct ScanState: Equatable, Sendable {
+        var block: BlockState = .none
+        // The content column of each open list item, outermost first. Indented
+        // code inside a list begins four columns past the *item's* content, not
+        // past the margin.
+        var listIndents: [Int] = []
+        // Indented code cannot interrupt a paragraph: an indented line beneath
+        // one is a lazy continuation.
+        var paragraphOpen: Bool = false
+
+        public init() {}
+    }
+
     public static func scan(_ text: String) -> [SourceLine] {
         let raw = split(text)
         let frontMatterEnd = frontMatterClose(raw.map(\.text))
 
         var lines: [SourceLine] = []
         lines.reserveCapacity(raw.count)
-
-        var state = BlockState.none
-        // The content column of each open list item, outermost first. Indented
-        // code inside a list begins four columns past the *item's* content, not
-        // past the margin; without this every indented list continuation would
-        // be mislabelled as code and skipped by every extraction step.
-        var listIndents: [Int] = []
-        // Indented code cannot interrupt a paragraph: an indented line beneath
-        // one is a lazy continuation.
-        var paragraphOpen = false
+        var state = ScanState()
 
         for (offset, entry) in raw.enumerated() {
             let number = offset + 1
-            let text = entry.text
-            let blank = isBlank(text)
-            let indent = indentWidth(text)
-
-            func emit(_ state: BlockState) {
-                lines.append(
-                    SourceLine(number: number, byteRange: entry.range, text: text, state: state)
-                )
-            }
-
-            // Front matter is decided up front, for the whole block or not at
-            // all: latching the state on an opening `---` that never closes
-            // disables every extraction step for the rest of the file (§13).
-            if let close = frontMatterEnd, number <= close {
-                emit(.frontMatter)
-                state = .none
-                paragraphOpen = false
-                continue
-            }
-
-            var entryState = state
-            switch entryState {
-            case .fence(let marker, let length, _):
-                emit(entryState)
-                if closesFence(text, marker: marker, length: length) { state = .none }
-                paragraphOpen = false
-                continue
-
-            case .htmlBlock:
-                emit(entryState)
-                if blank { state = .none }
-                paragraphOpen = false
-                continue
-
-            case .indentedCode:
-                // Closed by the first non-blank line that is not indented far
-                // enough; blank lines stay inside the block.
-                guard !blank, indent < (listIndents.last ?? 0) + 4 else {
-                    emit(.indentedCode)
-                    paragraphOpen = false
-                    continue
-                }
-                state = .none
-                entryState = .none
-
-            case .none, .frontMatter:
-                break
-            }
-
-            if blank {
-                emit(.none)
-                paragraphOpen = false
-                continue
-            }
-
-            let trimmed = text.trimmingCharacters(in: .whitespaces)
-            let thematicBreak = isThematicBreak(trimmed)
-
-            // Close any list item this line has outdented past, so the code
-            // threshold below is measured against the container we are in.
-            while let innermost = listIndents.last, indent < innermost {
-                listIndents.removeLast()
-            }
-
-            if indent >= (listIndents.last ?? 0) + 4, !paragraphOpen {
-                state = .indentedCode
-                emit(.indentedCode)
-                continue
-            }
-
-            emit(.none)
-
-            if !thematicBreak, let content = listItemContentIndent(text, indent: indent) {
-                listIndents.append(content)
-            }
-
-            if let opened = opensFence(text) {
-                state = opened
-                paragraphOpen = false
-            } else if opensHTMLBlock(text, interruptingParagraph: paragraphOpen) {
-                state = .htmlBlock
-                paragraphOpen = false
-            } else {
-                paragraphOpen = opensParagraph(text, trimmed: trimmed, thematicBreak: thematicBreak)
-            }
+            let inFrontMatter = frontMatterEnd.map { number <= $0 } ?? false
+            let entryState = step(&state, line: entry.text, insideFrontMatter: inFrontMatter)
+            lines.append(
+                SourceLine(number: number, byteRange: entry.range, text: entry.text, state: entryState)
+            )
         }
         return lines
+    }
+
+    /// Advances one line. Returns the state that line *begins* in, leaving
+    /// `state` holding what the next line begins in.
+    static func step(_ state: inout ScanState, line: String, insideFrontMatter: Bool) -> BlockState {
+        // Front matter is decided for the whole block or not at all: latching
+        // on an opening `---` that never closes would disable every extraction
+        // step for the rest of the file (§13).
+        if insideFrontMatter {
+            state.block = .none
+            state.paragraphOpen = false
+            return .frontMatter
+        }
+
+        let blank = isBlank(line)
+        let indent = indentWidth(line)
+        var entryState = state.block
+
+        switch entryState {
+        case .fence(let marker, let length, _):
+            if closesFence(line, marker: marker, length: length) { state.block = .none }
+            state.paragraphOpen = false
+            return entryState
+
+        case .htmlBlock:
+            if blank { state.block = .none }
+            state.paragraphOpen = false
+            return entryState
+
+        case .indentedCode:
+            // Closed by the first non-blank line not indented far enough;
+            // blank lines stay inside the block.
+            guard !blank, indent < (state.listIndents.last ?? 0) + 4 else {
+                state.paragraphOpen = false
+                return .indentedCode
+            }
+            state.block = .none
+            entryState = .none
+
+        case .none, .frontMatter:
+            break
+        }
+
+        if blank {
+            state.paragraphOpen = false
+            return .none
+        }
+
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let thematicBreak = isThematicBreak(trimmed)
+
+        // Close any list item this line has outdented past, so the code
+        // threshold below is measured against the container we are in.
+        while let innermost = state.listIndents.last, indent < innermost {
+            state.listIndents.removeLast()
+        }
+
+        if indent >= (state.listIndents.last ?? 0) + 4, !state.paragraphOpen {
+            state.block = .indentedCode
+            return .indentedCode
+        }
+
+        if !thematicBreak, let content = listItemContentIndent(line, indent: indent) {
+            state.listIndents.append(content)
+        }
+
+        if let opened = opensFence(line) {
+            state.block = opened
+            state.paragraphOpen = false
+        } else if opensHTMLBlock(line, interruptingParagraph: state.paragraphOpen) {
+            state.block = .htmlBlock
+            state.paragraphOpen = false
+        } else {
+            state.paragraphOpen = opensParagraph(line, trimmed: trimmed, thematicBreak: thematicBreak)
+        }
+        return .none
     }
 
     // MARK: - Lines
