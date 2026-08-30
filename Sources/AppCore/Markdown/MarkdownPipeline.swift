@@ -31,7 +31,8 @@ public enum MarkdownPipeline {
         // morph adds or removes just this one node when the setting changes,
         // instead of re-keying the document behind it.
         if options.showFrontMatter, !pre.frontMatter.isEmpty {
-            rendered.insert(frontMatterBlock(pre.frontMatter, renderer), at: 0)
+            rendered.insert(
+                frontMatterBlock(pre.frontMatter, end: pre.frontMatterEnd, renderer), at: 0)
         }
 
         return RenderResult(
@@ -46,13 +47,20 @@ public enum MarkdownPipeline {
     /// The front-matter keys as a definition list (§8.3). Line 1 is its
     /// anchor: it is emitted above the first block, so §7's map must not see it
     /// claiming a line further down the file.
+    ///
+    /// The extent runs to the closing fence, not to line 1. §7.1 builds a knot
+    /// at `line` and another at `end + 1`, so a one-line extent over a block
+    /// that occupies the whole of the front matter drove the preview past the
+    /// metadata box and into the first heading while the source was still
+    /// scrolling through the keys.
     private nonisolated static func frontMatterBlock(
-        _ entries: [(key: String, value: String)], _ renderer: HTMLRenderer
+        _ entries: [(key: String, value: String)], end: Int, _ renderer: HTMLRenderer
     ) -> RenderedBlock {
         let rows = entries.map { entry in
             "<dt>\(renderer.escape(entry.key))</dt><dd>\(renderer.escape(entry.value))</dd>"
         }.joined()
-        let html = "<div id=\"front-matter\" data-src-line=\"1\" data-src-end=\"1\"><dl>\(rows)</dl></div>"
+        let html = "<div id=\"front-matter\" data-src-line=\"1\" data-src-end=\"\(max(1, end))\">"
+            + "<dl>\(rows)</dl></div>"
         return RenderedBlock(key: HTMLRenderer.contentKey(html), line: 1, html: html)
     }
 

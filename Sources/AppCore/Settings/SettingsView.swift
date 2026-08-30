@@ -222,6 +222,9 @@ private struct SettingControl: View {
             Toggle("", isOn: Binding(get: { on }, set: { value = .flag($0) }))
                 .labelsHidden()
 
+        case .choice(let choice) where definition.freeText:
+            TypefaceControl(definition: definition, choice: choice, value: $value)
+
         case .choice(let choice):
             Picker("", selection: Binding(get: { choice }, set: { value = .choice($0) })) {
                 ForEach(definition.choices ?? [choice], id: \.self) { option in
@@ -232,18 +235,7 @@ private struct SettingControl: View {
             .frame(width: 190)
 
         case .number(let n):
-            HStack(spacing: 8) {
-                if let range = definition.range {
-                    Slider(value: Binding(get: { n }, set: { value = .number(rounded($0)) }),
-                           in: range)
-                        .frame(width: 130)
-                }
-                TextField("", value: Binding(get: { n }, set: { value = .number($0) }),
-                          format: .number.precision(.fractionLength(0...2)))
-                    .labelsHidden()
-                    .frame(width: 58)
-                    .multilineTextAlignment(.trailing)
-            }
+            NumberControl(definition: definition, number: n, value: $value)
 
         case .text(let text):
             TextField("", text: Binding(get: { text }, set: { value = .text($0) }))
@@ -273,12 +265,6 @@ private struct SettingControl: View {
         }
     }
 
-    /// Sliders over integral ranges should not produce 599.7 for a font weight.
-    private func rounded(_ n: Double) -> Double {
-        guard let range = definition.range else { return n }
-        return range.upperBound - range.lowerBound >= 20 ? n.rounded() : (n * 100).rounded() / 100
-    }
-
     private func label(for option: String) -> String {
         switch option {
         case "auto": "Automatic"
@@ -293,8 +279,121 @@ private struct SettingControl: View {
         case "github-dark": "GitHub Dark"
         case "hidden": "Hidden"
         case "metadata": "Show as Metadata"
+        case "follow": "Follow Borders"
+        case "system": "System"
         default: option.prefix(1).uppercased() + option.dropFirst()
         }
+    }
+}
+
+/// §8.3's typeface control: the curated list *and* the generated stack, shown
+/// and editable as free text.
+///
+/// The stack is what reaches the CSS and the export — a bare family name would
+/// export something no other machine can satisfy (§8.3) — so the stack is what
+/// the field shows. Choosing a curated name from the menu stores the name;
+/// typing anything else stores it verbatim, which `SettingsCatalogue.stack(for:)`
+/// already passes straight through.
+private struct TypefaceControl: View {
+    let definition: SettingDefinition
+    let choice: String
+    @Binding var value: SettingValue
+
+    var body: some View {
+        HStack(spacing: 4) {
+            TextField("", text: Binding(
+                get: { SettingsCatalogue.stack(for: choice) },
+                set: { typed in
+                    // Typing a curated stack back in is the same choice as
+                    // picking its name, and storing the name keeps the row
+                    // reading as that face rather than as a wall of fallbacks.
+                    let named = SettingsCatalogue.fontStacks.first { $0.value == typed }?.key
+                    value = .choice(named ?? typed)
+                }
+            ))
+            .labelsHidden()
+            .font(.caption.monospaced())
+            .frame(width: 156)
+            .help("The font stack written into the preview and the export.")
+
+            Menu {
+                ForEach(definition.choices ?? [], id: \.self) { option in
+                    Button(option) { value = .choice(option) }
+                }
+            } label: {
+                Image(systemName: "textformat")
+            }
+            .menuStyle(.borderlessButton)
+            .frame(width: 30)
+        }
+    }
+}
+
+/// A slider and a field over one number.
+///
+/// The field is the fiddly half. §8.3 declares a range for every number and the
+/// slider is bounded by it, but the field was not: 900 typed into a 9…32 Base
+/// Size emitted `--base-size: 900px` and the preview became unreadable with
+/// nothing on screen to say why.
+///
+/// Clamping the binding on each keystroke is not the fix — the field re-reads
+/// its text from the value, so typing 18 would go 1 → 9 → "98" → 32 and the
+/// reader could never reach it. So the field owns its text: a value inside the
+/// range is written as it is typed, and anything else is clamped once the edit
+/// finishes.
+private struct NumberControl: View {
+    let definition: SettingDefinition
+    let number: Double
+    @Binding var value: SettingValue
+
+    @State private var text = ""
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let range = definition.range {
+                Slider(value: Binding(get: { number }, set: { value = .number(constrained($0)) }),
+                       in: range)
+                    .frame(width: 130)
+            }
+            TextField("", text: $text)
+                .labelsHidden()
+                .frame(width: 58)
+                .multilineTextAlignment(.trailing)
+                .focused($editing)
+                // Only a value that differs is written. Seeding the field from
+                // the setting is itself a change to `text`, and writing that
+                // back would create a per-document override for every number
+                // row the reader merely *looked* at (§8.2).
+                .onChange(of: text) { _, typed in
+                    guard let typed = Double(typed),
+                          definition.range?.contains(typed) ?? true,
+                          constrained(typed) != number
+                    else { return }
+                    value = .number(constrained(typed))
+                }
+                .onChange(of: editing) { _, focused in if !focused { commit() } }
+                .onSubmit { commit() }
+        }
+        .onChange(of: number, initial: true) { _, n in
+            if !editing { text = SettingsCSS.format(n) }
+        }
+    }
+
+    private func commit() {
+        let clamped = constrained(Double(text) ?? number)
+        // Same rule as above: tabbing through a field is not an edit.
+        if clamped != number { value = .number(clamped) }
+        text = SettingsCSS.format(clamped)
+    }
+
+    /// Sliders over integral ranges should not produce 599.7 for a font weight.
+    private func constrained(_ n: Double) -> Double {
+        guard let range = definition.range else { return n }
+        let bounded = min(max(n, range.lowerBound), range.upperBound)
+        return range.upperBound - range.lowerBound >= 20
+            ? bounded.rounded()
+            : (bounded * 100).rounded() / 100
     }
 }
 

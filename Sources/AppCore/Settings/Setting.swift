@@ -73,6 +73,11 @@ public struct SettingDefinition: Sendable {
     public let value: SettingValue      // the default
     public let effect: SettingEffect
     public let choices: [String]?
+    /// §8.3: "the generated stack is shown and editable as free text for
+    /// anything else". A closed picker cannot express a face the curated list
+    /// does not name, and `SettingsCatalogue.stack(for:)` already passes an
+    /// unknown string through — the window was the only thing refusing it.
+    public let freeText: Bool
     public let range: ClosedRange<Double>?
     public let note: String?
     /// Non-nil when the setting is modelled but the feature that reads it has
@@ -83,7 +88,7 @@ public struct SettingDefinition: Sendable {
 
     init(
         _ key: String, _ group: SettingGroup, _ label: String, _ value: SettingValue,
-        _ effect: SettingEffect, choices: [String]? = nil,
+        _ effect: SettingEffect, choices: [String]? = nil, freeText: Bool = false,
         range: ClosedRange<Double>? = nil, note: String? = nil,
         unavailable: String? = nil
     ) {
@@ -93,6 +98,7 @@ public struct SettingDefinition: Sendable {
         self.value = value
         self.effect = effect
         self.choices = choices
+        self.freeText = freeText
         self.range = range
         self.note = note
         self.unavailable = unavailable

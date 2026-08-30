@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import AppCore
@@ -224,13 +225,32 @@ struct SettingsCSSTests {
         }
     }
 
-    @Test("Structural settings are never emitted as properties")
+    /// §4.3's five ⚙ settings change the DOM and must not also travel the
+    /// custom-property path.
+    ///
+    /// Asserted as behaviour, because the obvious assertion cannot fail:
+    /// `vars["--" + definition.key]` looks up a *dotted* key, and no variable
+    /// name contains a dot — so re-declaring `page.frontMatter` as
+    /// `.variable("front-matter")`, the exact regression this guards, left the
+    /// old test green.
+    @Test("Changing a structural setting moves no CSS property")
     func structuralSettingsAreNotVariables() {
-        let vars = SettingsCSS.variables(from: defaults)
+        let base = SettingsCSS.variables(from: defaults)
         for definition in SettingsCatalogue.all where definition.isStructural {
-            #expect(vars["--\(definition.key)"] == nil)
+            var changed = defaults
+            changed[definition.key] = SettingsCSSTests.alternative(to: definition)
+            #expect(changed[definition.key] != defaults[definition.key],
+                    "\(definition.key) was not actually changed")
+            #expect(SettingsCSS.variables(from: changed) == base,
+                    "\(definition.key) reached the CSS")
         }
-        #expect(vars["--code-theme"] == nil)
+        // Named rather than counted, so adding a sixth ⚙ setting is a decision
+        // someone has to write down: §4.3's five, plus the collapsed callout,
+        // which is a `<details open>` attribute and cannot be styling either.
+        #expect(Set(SettingsCatalogue.all.filter(\.isStructural).map(\.key)) == [
+            "page.frontMatter", "code.theme", "code.lineNumbers",
+            "images.caption", "callouts.collapsed", "footnotes.placement",
+        ])
     }
 
     /// A variable nothing reads is a setting that does nothing. The stylesheet
@@ -246,15 +266,40 @@ struct SettingsCSSTests {
         // something CSS can act on.
         let bridge = try String(contentsOf: root.appendingPathComponent("preview/bridge.js"),
                                 encoding: .utf8)
+        // Probe values rather than the defaults: an unset colour emits nothing,
+        // so iterating the *default* emission skipped 25 of the 26 colour
+        // variables this check exists to protect. Every setting is moved off its
+        // default at once, which also brings out the composed values —
+        // `--task-checkbox-tick` and the rest — that only exist for one choice.
+        var probed = defaults
+        for definition in SettingsCatalogue.all {
+            probed[definition.key] = SettingsCSSTests.alternative(to: definition)
+        }
+        let emitted = SettingsCSS.variables(from: probed)
         // The mapper's own composed values reference a few variables in place
-        // of the stylesheet; both count as a reader.
-        let composed = SettingsCSS.variables(from: defaults).values.joined(separator: " ")
-        for name in SettingsCSS.variables(from: defaults).keys {
-            let bare = name.dropFirst(2)
-            #expect(css.contains("var(\(name)") || composed.contains("var(\(name)")
-                        || css.contains("\(bare):") || bridge.contains("\(name)"),
+        // of the stylesheet; both count as a reader, and both configurations
+        // count — `--table-borders: 0` names no width, so Borders → None is
+        // exactly the case in which the width has nothing to reach.
+        let composed = (Array(emitted.values) + Array(SettingsCSS.variables(from: defaults).values))
+            .joined(separator: " ")
+        for name in emitted.keys {
+            // No `css.contains("\(bare):")` arm. `--text-align`'s bare name is a
+            // CSS *property* name, so `text-align:` matched the declaration that
+            // reads the variable rather than the reference to it, and the check
+            // passed whether or not the variable was ever mentioned — for five
+            // variables it was asserting nothing at all. The bridge arm is
+            // narrowed to a quoted name for the same reason: `--measure` appears
+            // there only in a comment.
+            // Delimited: `var(--quote-padding` also matches a rule that reads
+            // `var(--quote-paddingX)`, so a renamed variable stayed "used".
+            // Every real reference is either `var(--x,` or `var(--x)`.
+            let read = { (text: String) in
+                text.contains("var(\(name),") || text.contains("var(\(name))")
+            }
+            #expect(read(css) || read(composed) || bridge.contains("\"\(name)\""),
                     "\(name) is emitted but nothing reads it")
         }
+        #expect(emitted.count > 90, "only \(emitted.count) variables were probed")
     }
 
     @Test("A user-typed quote in a text setting cannot break out of the value")
@@ -334,6 +379,28 @@ struct StructuralSettingsTests {
             "Text with ![alt](p.png) inside.", options: RenderOptions(imageCaptions: true))
         #expect(!inline.html.contains("<figure"))
         #expect(inline.html.contains("<p"))
+    }
+
+    /// The stylesheet cannot make this distinction: `:only-child` counts
+    /// element children, so `p > img:only-child` matches an image with a
+    /// sentence wrapped around it too — which is how "block images only when
+    /// the image is the paragraph" still broke every inline image.
+    @Test("Only a paragraph that is an image is marked for a block image box")
+    func imageOnlyParagraphIsMarked() {
+        let alone = MarkdownPipeline.render("![alt](p.png)")
+        #expect(alone.html.contains("<p class=\"image-block\""))
+
+        // The case the marking exists to protect.
+        let inline = MarkdownPipeline.render("Text with ![alt](p.png) inside.")
+        #expect(!inline.html.contains("image-block"))
+        // A row of badges is not one image either.
+        let row = MarkdownPipeline.render("![a](a.png) ![b](b.png)")
+        #expect(!row.html.contains("image-block"))
+        // Captions take over the same paragraph, so the class must not double up.
+        let captioned = MarkdownPipeline.render(
+            "![alt](p.png)", options: RenderOptions(imageCaptions: true))
+        #expect(captioned.html.contains("<figure"))
+        #expect(!captioned.html.contains("image-block"))
     }
 
     @Test("Collapsed-by-default applies only where the source did not say")
@@ -443,6 +510,72 @@ struct ResolvedSettingsTests {
         editor = EditorSettings(fontChoice: "Menlo", size: 15)
         #expect(editor.font.isFixedPitch)
         #expect(editor.font.pointSize == 15)
+    }
+
+    /// The other half of that guard, and the one that was missing: a face the
+    /// picker *offers* and the resolver then discards is an enabled control
+    /// that does nothing — five of the seven it used to offer (Georgia,
+    /// Helvetica, Palatino, System Sans, System Serif) all came back as the
+    /// same system monospace, and `SourceEditor` then skipped the repaint
+    /// because nothing had changed.
+    @Test("Every typeface the editor offers resolves to a different real face")
+    func editorTypefacesAreUsable() {
+        let choices = SettingsCatalogue.byKey["editor.font"]?.choices ?? []
+        #expect(choices.count >= 3, "a picker of one is not a choice")
+        var faces: Set<String> = []
+        for choice in choices {
+            let font = EditorSettings(fontChoice: choice, size: 15)
+            #expect(font.font.isFixedPitch, "\(choice) is not fixed pitch")
+            #expect(NSFont(name: EditorSettings.family(for: choice), size: 15) != nil,
+                    "\(choice) names no face this machine has")
+            faces.insert(font.font.fontName)
+        }
+        #expect(faces.count == choices.count,
+                "\(choices.count) choices collapsed to \(faces.count) faces: \(faces.sorted())")
+    }
+
+    /// §8.5 and §4.3 have to reach every open document, not just the frontmost
+    /// one. The handlers used to live in `DocumentPane`, which is built only for
+    /// the active tab, and `onChange` fires on a *change* — so switching tabs
+    /// re-read globals that had not moved and never ran: line numbers rendered
+    /// in tab 1 and not in tab 2 from the same global, and a newly opened tab
+    /// kept `RenderOptions()` and a 120 ms debounce whatever §8.5 said.
+    @Test("A global reaches a document that is not on screen")
+    func globalsReachEveryTab() {
+        let settings = store()
+        let workspace = Workspace()
+        let a = workspace.newDocument()
+        let b = workspace.newDocument()
+        settings.set("code.lineNumbers", .flag(true), scope: .global, for: nil)
+        settings.set("app.syncScroll", .flag(false), scope: .global, for: nil)
+        settings.set("app.debounce", .number(40), scope: .global, for: nil)
+
+        settings.pushSettings(to: workspace.tabs)
+
+        for tab in [a, b] {
+            #expect(tab.renderOptions.lineNumbers)
+            #expect(!tab.sync.isEnabled)
+            #expect(tab.renderDebounce == .milliseconds(40))
+        }
+
+        // …and a per-document override still wins on the document that holds it.
+        settings.set("code.lineNumbers", .flag(false), scope: .document, for: b)
+        settings.pushSettings(to: workspace.tabs)
+        #expect(a.renderOptions.lineNumbers)
+        #expect(!b.renderOptions.lineNumbers)
+    }
+
+    /// The value the push is keyed on has to move when a tab is *opened*, or a
+    /// new tab is never pushed to at all — which is how one arrived with the
+    /// built-in defaults rather than the reader's.
+    @Test("Opening a document moves the value the push is keyed on")
+    func openingATabMovesTheKey() {
+        let settings = store()
+        let workspace = Workspace()
+        _ = workspace.newDocument()
+        let before = settings.tabSettings(for: workspace.tabs)
+        _ = workspace.newDocument()
+        #expect(settings.tabSettings(for: workspace.tabs) != before)
     }
 
     @Test("Every setting the window can present has a definition behind it")

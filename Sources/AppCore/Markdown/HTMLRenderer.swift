@@ -176,7 +176,14 @@ final class HTMLRenderer {
     /// A paragraph holding one image and nothing else, as a captioned figure.
     /// Returns nil when the paragraph has any other content, so ordinary prose
     /// with an inline image is untouched.
-    private func figureFragment(_ inlines: [Inline], line: String) -> String? {
+    /// The single image a paragraph consists of, or nil if the paragraph holds
+    /// anything else.
+    ///
+    /// CSS cannot ask this question. `p > img:only-child` counts *element*
+    /// children only, so it matches an image with a sentence wrapped around it
+    /// — which is how "block-level only where the image is the paragraph"
+    /// still broke every inline image. Only the renderer knows.
+    private func soleImage(_ inlines: [Inline]) -> (source: String, title: String?, alt: [Inline])? {
         var image: (source: String, title: String?, alt: [Inline])?
         for inline in inlines {
             switch inline {
@@ -189,7 +196,11 @@ final class HTMLRenderer {
                 return nil
             }
         }
-        guard let image else { return nil }
+        return image
+    }
+
+    private func figureFragment(_ inlines: [Inline], line: String) -> String? {
+        guard let image = soleImage(inlines) else { return nil }
         let caption = plainText(image.alt)
         let rendered = render(Inline.image(source: image.source, title: image.title, alt: image.alt))
         // No alt text is no caption — but still a figure, so the layout does
@@ -212,7 +223,11 @@ final class HTMLRenderer {
             if options.imageCaptions, let figure = figureFragment(inlines, line: line) {
                 return figure
             }
-            return "<p\(line)>\(render(inlines))</p>"
+            // Marked for the stylesheet, which cannot detect this itself: only
+            // a paragraph that *is* an image gets a block image box, and so
+            // §8.3's alignment. Everything else stays inline, mid-sentence.
+            let cls = soleImage(inlines) != nil ? " class=\"image-block\"" : ""
+            return "<p\(cls)\(line)>\(render(inlines))</p>"
 
         case .codeBlock(let language, let code, _):
             let cls = language.map { " class=\"language-\(escape($0))\"" } ?? ""

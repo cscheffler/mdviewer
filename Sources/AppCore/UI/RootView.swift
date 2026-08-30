@@ -3,6 +3,7 @@ import SwiftUI
 /// The single window (§9.3): one tab strip above one split pane.
 public struct RootView: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(SettingsStore.self) private var settings
 
     public init() {}
 
@@ -20,6 +21,18 @@ public struct RootView: View {
             }
         }
         .frame(minWidth: 640, minHeight: 420)
+        // §4.3 and §8.5: the settings a tab caches are pushed from here, where
+        // every open tab is in view, rather than from `DocumentPane`, which is
+        // built only for the frontmost one. `onChange` fires on a *change*, so
+        // a handler inside the pane could not fire on a tab switch — the
+        // globals it observes have not moved — and a background tab kept the
+        // built-in defaults: line numbers rendered in tab 1 and not in tab 2
+        // from the same global, and a newly opened tab debounced at 120 ms
+        // whatever §8.5 said. Keying the value by tab makes opening one a
+        // change like any other.
+        .onChange(of: settings.tabSettings(for: workspace.tabs), initial: true) { _, _ in
+            settings.pushSettings(to: workspace.tabs)
+        }
         .onDrop(of: FileDrop.types, isTargeted: nil) { providers in
             FileDrop.accept(providers, in: workspace)
         }
@@ -87,21 +100,6 @@ struct DocumentPane: View {
                     }
                 }
             }
-        }
-        // §4.3: the structural settings are the only ones that re-render, and
-        // they are pushed here rather than read inside the pane so a change
-        // reaches the tab even while a different tab is on screen.
-        .onChange(of: settings.renderOptions(for: tab), initial: true) { _, options in
-            tab.renderOptions = options
-        }
-        // §7.4 and §8.5. Both live on the tab because the panes are rebound
-        // rather than rebuilt across a switch, so neither can read them from a
-        // view that only exists while its document is the active one.
-        .onChange(of: settings.flag("app.syncScroll"), initial: true) { _, on in
-            tab.sync.isEnabled = on
-        }
-        .onChange(of: settings.number("app.debounce"), initial: true) { _, ms in
-            tab.renderDebounce = .milliseconds(Int(max(0, ms)))
         }
     }
 

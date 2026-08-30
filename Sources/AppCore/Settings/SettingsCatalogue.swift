@@ -30,8 +30,18 @@ public enum SettingsCatalogue {
         "Georgia": "Georgia, \"Times New Roman\", serif",
         "Palatino": "\"Palatino\", \"Palatino Linotype\", Georgia, serif",
         "Menlo": "Menlo, Monaco, Consolas, monospace",
+        "Monaco": "Monaco, Menlo, Consolas, monospace",
+        "Courier": "\"Courier New\", Courier, monospace",
     ]
     public static let fontChoices = fontStacks.keys.sorted()
+
+    /// The fixed-pitch subset. §5 keeps the source pane a monospace grid and
+    /// `EditorSettings.font` silently discards anything else, so offering the
+    /// proportional faces there was an *enabled* control that does nothing —
+    /// the one thing §8's own principle rules out. Code in the preview is
+    /// monospaced for the same reason (§8.3 calls it "monospace typeface").
+    public static let monoFontChoices =
+        fontStacks.filter { $0.value.hasSuffix("monospace") }.keys.sorted()
 
     /// Resolves a typeface choice to the stack that ships in the CSS and the
     /// export; anything not in the curated list is passed through as typed.
@@ -45,7 +55,8 @@ public enum SettingsCatalogue {
         .init("page.theme", .page, "Theme", .choice("auto"), .variable("theme"),
               choices: ["auto", "light", "dark"]),
         .init("page.background", .page, "Background", .colour(""), .variable("page-background"),
-              note: "Empty follows the appearance."),
+              note: "Empty follows the appearance. A colour set here settles it, "
+                  + "so unset text stays legible against it."),
         .init("page.foreground", .page, "Text Colour", .colour(""), .variable("page-foreground")),
         .init("page.measure", .page, "Content Width", .number(42), .variable("measure", unit: "rem"),
               range: 20...120),
@@ -60,7 +71,7 @@ public enum SettingsCatalogue {
 
     static let body: [SettingDefinition] = [
         .init("body.font", .body, "Typeface", .choice("System Sans"), .variable("body-font"),
-              choices: fontChoices),
+              choices: fontChoices, freeText: true),
         .init("body.size", .body, "Base Size", .number(16), .variable("base-size", unit: "px"),
               range: 9...32),
         .init("body.lineHeight", .body, "Line Height", .number(1.65), .variable("line-height"),
@@ -75,7 +86,7 @@ public enum SettingsCatalogue {
 
     static let headings: [SettingDefinition] = [
         .init("headings.font", .headings, "Typeface", .choice("System Sans"),
-              .variable("heading-font"), choices: fontChoices + ["Inherit"]),
+              .variable("heading-font"), choices: fontChoices + ["Inherit"], freeText: true),
         .init("headings.scale", .headings, "Scale Ratio", .number(1.25),
               .variable("heading-scale"), range: 1...1.8),
         .init("headings.weight", .headings, "Weight", .number(600), .variable("heading-weight"),
@@ -88,12 +99,13 @@ public enum SettingsCatalogue {
         .init("headings.lineHeight", .headings, "Line Height", .number(1.25),
               .variable("heading-line-height"), range: 0.9...2),
         .init("headings.numbering", .headings, "Section Numbering", .flag(false),
-              .variable("heading-numbering")),
+              .variable("heading-numbering"),
+              note: "Numbers H2–H4 as 1, 1.1, 1.1.1. H1 is the title; H5–H6 sit at body size."),
     ]
 
     static let code: [SettingDefinition] = [
         .init("code.font", .code, "Monospace Typeface", .choice("System Mono"),
-              .variable("mono-font"), choices: fontChoices),
+              .variable("mono-font"), choices: monoFontChoices, freeText: true),
         .init("code.size", .code, "Size", .number(0.85), .variable("code-size", unit: "em"),
               range: 0.6...1.4),
         .init("code.inlineBackground", .code, "Inline Background", .colour(""),
@@ -112,9 +124,11 @@ public enum SettingsCatalogue {
               .variable("code-block-padding", unit: "em"), range: 0...3),
         .init("code.theme", .code, "Syntax Theme", .choice("auto"), .structural,
               choices: ["auto", "github", "github-dark"],
-              note: "Auto follows the system appearance. Swaps a stylesheet (§4.3)."),
+              note: "Auto follows the page theme, which follows the system "
+                  + "appearance. Swaps a stylesheet (§4.3)."),
         .init("code.lineNumbers", .code, "Line Numbers", .flag(false), .structural,
-              note: "Changes the DOM (§4.3)."),
+              note: "Changes the DOM (§4.3). Numbered blocks scroll rather than "
+                  + "wrap, so the gutter cannot drift from the rows."),
         .init("code.wrap", .code, "Wrapping", .choice("scroll"), .variable("code-wrap"),
               choices: ["scroll", "wrap"]),
         .init("code.tabWidth", .code, "Tab Width", .number(4), .variable("tab-size"), range: 1...8),
@@ -127,10 +141,15 @@ public enum SettingsCatalogue {
               .variable("list-indent", unit: "em"), range: 0...5),
         .init("lists.nestedSpacing", .lists, "Nested Spacing", .number(0.1),
               .variable("list-nested-spacing", unit: "em"), range: 0...2),
+        .init("lists.markerStyle", .lists, "Marker Style", .choice("auto"),
+              .variable("list-marker-style"),
+              choices: ["auto", "disc", "circle", "square", "none"],
+              note: "Bullet lists. A numbered list's marker is its numbering."),
         .init("lists.markerColour", .lists, "Marker Colour", .colour(""),
               .variable("list-marker-colour")),
         .init("lists.markerGap", .lists, "Marker Gap", .number(0.45),
-              .variable("list-marker-gap", unit: "em"), range: 0...2),
+              .variable("list-marker-gap", unit: "em"), range: 0...2,
+              note: "Task-list checkboxes. Bullet and number markers keep the browser's gap."),
         .init("lists.checkbox", .lists, "Task Checkbox", .choice("system"),
               .variable("task-checkbox"), choices: ["system", "square"]),
     ]
@@ -150,6 +169,10 @@ public enum SettingsCatalogue {
               .variable("table-header-weight"), range: 300...900),
         .init("tables.headerBackground", .tables, "Header Background", .colour(""),
               .variable("table-header-background")),
+        .init("tables.headerUnderline", .tables, "Header Underline", .choice("follow"),
+              .variable("table-header-underline"),
+              choices: ["follow", "none", "thin", "medium", "thick"],
+              note: "Follow matches the table's own borders."),
         .init("tables.zebra", .tables, "Zebra Striping", .flag(false), .variable("table-zebra")),
         .init("tables.zebraColour", .tables, "Zebra Colour", .colour(""),
               .variable("table-zebra-colour")),
@@ -168,6 +191,8 @@ public enum SettingsCatalogue {
               .variable("quote-border-colour")),
         .init("quotes.padding", .quotes, "Padding", .number(1),
               .variable("quote-padding", unit: "em"), range: 0...4),
+        .init("quotes.indent", .quotes, "Indent", .number(0),
+              .variable("quote-indent", unit: "em"), range: 0...4),
         .init("quotes.italic", .quotes, "Italic", .flag(false), .variable("quote-style")),
         .init("quotes.colour", .quotes, "Text Colour", .colour(""), .variable("quote-colour")),
         .init("quotes.background", .quotes, "Background", .colour(""), .variable("quote-background")),
@@ -195,7 +220,11 @@ public enum SettingsCatalogue {
               choices: ["always", "never", "hover"]),
         .init("links.external", .links, "External Indicator", .flag(false),
               .variable("link-external")),
-        .init("links.wiki", .links, "Wiki-link Colour", .colour(""), .variable("wiki-colour")),
+        // Wired, and inert until wiki-links can resolve: §3.4 emits every one of
+        // them as `.broken`, and `.wikilink.broken` out-specifies `.wikilink`,
+        // so today this colour has no element to land on.
+        .init("links.wiki", .links, "Wiki-link Colour", .colour(""), .variable("wiki-colour"),
+              note: "Resolved wiki-links. Every link is unresolved until the vault index ships."),
         .init("links.broken", .links, "Broken Wiki-link", .colour("#c2410c"),
               .variable("wiki-broken-colour")),
     ]
@@ -229,7 +258,9 @@ public enum SettingsCatalogue {
               choices: FootnotePlacement.allCases.map(\.rawValue),
               note: "Moves elements between parents (§3.5)."),
         .init("footnotes.marker", .footnotes, "Marker Style", .choice("numeric"),
-              .variable("footnote-marker"), choices: ["numeric", "symbol", "letter"]),
+              .variable("footnote-marker"), choices: ["numeric", "symbol", "letter"],
+              note: "The end-of-document list. After-block and margin notes are "
+                  + "labelled with the numeral their citation carries."),
         .init("footnotes.size", .footnotes, "Size", .number(0.9),
               .variable("footnote-size", unit: "em"), range: 0.6...1.2),
         .init("footnotes.colour", .footnotes, "Colour", .colour(""), .variable("footnote-colour")),
@@ -260,7 +291,8 @@ public enum SettingsCatalogue {
 
     static let editor: [SettingDefinition] = [
         .init("editor.font", .editor, "Typeface", .choice("System Mono"), .local,
-              choices: fontChoices),
+              choices: monoFontChoices,
+              note: "Fixed-pitch only: §5 keeps the source pane a monospace grid."),
         .init("editor.size", .editor, "Size", .number(13), .local, range: 9...28),
         .init("editor.lineHeight", .editor, "Line Height", .number(1.3), .local, range: 1...2.4),
         .init("editor.lineNumbers", .editor, "Line Numbers", .flag(false), .local,
@@ -272,6 +304,10 @@ public enum SettingsCatalogue {
               unavailable: "Editor chrome ships with M9."),
         .init("editor.highlightLine", .editor, "Highlight Current Line", .flag(false), .local,
               unavailable: "Editor chrome ships with M9."),
+        .init("editor.syntaxTheme", .editor, "Syntax Colour Theme", .choice("system"),
+              .local, choices: ["system"],
+              note: "One appearance-aware palette today (§5.1).",
+              unavailable: "Alternative editor palettes ship with M9."),
         .init("editor.tabWidth", .editor, "Tab Width", .number(4), .local, range: 1...8),
         .init("editor.softTabs", .editor, "Insert Spaces", .flag(true), .local,
               unavailable: "Editor chrome ships with M9."),

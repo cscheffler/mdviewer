@@ -123,6 +123,24 @@ struct PipelineTests {
         #expect(result.html.contains("<h1 data-src-line=\"5\" data-src-end=\"5\">Body</h1>"))
     }
 
+    /// §7.1 interpolates over a block's *extent*, and the front-matter box is
+    /// the one block whose span the AST cannot supply. Claiming `data-src-end="1"`
+    /// for a block that occupies the whole of the front matter drove the preview
+    /// past the metadata and into the first heading while the source pane was
+    /// still scrolling through the keys.
+    @Test("The front-matter block spans the front matter, not one line")
+    func frontMatterExtent() {
+        let source = "---\ntitle: Hi\nauthor: Carl\ntags: a, b\n---\n\n# Body\n"
+        let shown = MarkdownPipeline.render(source, options: RenderOptions(showFrontMatter: true))
+        let block = shown.blocks.first
+        #expect(block?.line == 1)
+        #expect(block?.html.contains("data-src-line=\"1\" data-src-end=\"5\"") == true,
+                "\(block?.html ?? "no block")")
+        #expect(Preprocessor.run(source).frontMatterEnd == 5)
+        // No front matter is no extent to claim.
+        #expect(Preprocessor.run("# Body\n").frontMatterEnd == 0)
+    }
+
     // MARK: - Callouts (§3.3)
 
     @Test("A recognised callout type becomes a callout, not a blockquote")

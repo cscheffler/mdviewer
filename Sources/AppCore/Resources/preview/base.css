@@ -27,7 +27,7 @@ body {
   hyphens: var(--hyphens, manual);
   -webkit-hyphens: var(--hyphens, manual);
   -webkit-font-smoothing: antialiased;
-  counter-reset: h2 mathblock;
+  counter-reset: h2 h3 h4 mathblock;
   /* `pre`, `table` and `.math-display` scroll themselves; prose has to break
      instead. One 150-character URL was enough to scroll the *whole* document
      sideways and take every other block off screen with it. */
@@ -50,8 +50,16 @@ h1 { font-size: calc(1em * var(--heading-scale, 1.25) * var(--heading-scale, 1.2
 h2 { font-size: calc(1em * var(--heading-scale, 1.25) * var(--heading-scale, 1.25)); }
 h3 { font-size: calc(1em * var(--heading-scale, 1.25)); }
 h4, h5, h6 { font-size: 1em; }
-h2 { counter-increment: h2; }
+/* §8.3 Headings → Section Numbering. Three levels, each resetting the ones
+   below it, so the numbering reads 1, 1.1, 1.1.1 rather than the flat h2-only
+   sequence M5 shipped. h1 is the document title and h5–h6 sit at body size, so
+   neither is numbered. */
+h2 { counter-increment: h2; counter-reset: h3 h4; }
+h3 { counter-increment: h3; counter-reset: h4; }
+h4 { counter-increment: h4; }
 h2::before { content: var(--heading-numbering, ""); }
+h3::before { content: var(--heading-numbering-3, ""); }
+h4::before { content: var(--heading-numbering-4, ""); }
 
 p { margin: 0 0 var(--paragraph-spacing, 1em); text-indent: var(--paragraph-indent, 0); }
 
@@ -59,14 +67,35 @@ a {
   color: var(--link-colour, color-mix(in srgb, currentColor 35%, #3a6fd8));
   text-decoration: var(--link-underline, none);
 }
-a:hover { color: var(--link-hover, inherit); text-decoration: var(--link-underline-hover, underline); }
+/* The hover fallback is the resting *link* colour, not `inherit`. `inherit`
+   resolves against the parent — body text — so with Links → Hover Colour left
+   on Automatic (the shipped state) every link lost its colour the moment the
+   pointer touched it. No `a:hover` rule existed before M5; this is what the
+   link computed to then. */
+a:hover {
+  color: var(--link-hover, var(--link-colour, color-mix(in srgb, currentColor 35%, #3a6fd8)));
+  text-decoration: var(--link-underline-hover, underline);
+}
 a[href^="http"]::after { content: var(--link-external, ""); font-size: 0.85em; }
 
 ul, ol { margin: 0 0 1em; padding-left: var(--list-indent, 1.6em); }
+/* §8.3 Lists → Marker Style, bullets only: an ordered list's marker *is* its
+   numbering. Each level carries the browser's own default as its fallback, so
+   leaving the setting on Automatic — which emits no property at all — keeps
+   the disc / circle / square nesting a single `ul` rule would flatten. */
+ul { list-style-type: var(--list-marker-style, disc); }
+ul ul { list-style-type: var(--list-marker-style, circle); }
+ul ul ul { list-style-type: var(--list-marker-style, square); }
 li { margin: var(--list-item-spacing, 0.25em) 0; }
 li::marker { color: var(--list-marker-colour, inherit); }
 li.task { list-style: none; margin-left: calc(-1 * var(--list-indent, 1.6em) * 0.84); }
 li.task input { margin-right: var(--list-marker-gap, 0.45em); vertical-align: baseline; }
+/* Restored from M4, where it was a constant 0.35em: without it a loose task
+   list — one whose items are wrapped in `<p>` — takes the full paragraph
+   spacing and every checkbox item gains about 0.65em. Expressed against the
+   item spacing so it follows Lists → Item Spacing; 0.25em × 1.4 is the 0.35em
+   it replaces. */
+li.task > p { margin-bottom: calc(var(--list-item-spacing, 0.25em) * 1.4); }
 /* "system" leaves the platform control alone. "square" arrives as four
    properties rather than one, because the alternative — a block of rules
    applied conditionally — is not something CSS can express here. Each fallback
@@ -124,7 +153,12 @@ pre code.hljs { background: none; padding: 0; }
 /* Line numbers (⚙ §8.3): the bridge adds `data-line` per row; the gutter is
    generated content, so it never lands in a copied selection. */
 pre.line-numbers { display: flex; gap: 1em; }
-pre.line-numbers > code { flex: 1 1 auto; min-width: 0; overflow-x: auto; }
+/* `white-space: pre` regardless of Code → Wrapping: the gutter is a fixed
+   column of one row per *logical* line, so a wrapped row shifts every number
+   below it by one — measured two rows adrift on a four-line block. Numbers
+   that are wrong are worse than numbers that are absent, so the gutter wins
+   and Code → Line Numbers says so. */
+pre.line-numbers > code { flex: 1 1 auto; min-width: 0; overflow-x: auto; white-space: pre; }
 .mdv-gutter {
   flex: 0 0 auto;
   text-align: right;
@@ -141,6 +175,7 @@ pre.line-numbers > code { flex: 1 1 auto; min-width: 0; overflow-x: auto; }
 
 blockquote {
   margin: 0 0 1em;
+  margin-left: var(--quote-indent, 0);
   padding: 0.1em 0 0.1em var(--quote-padding, 1em);
   border-left: var(--quote-border-width, 3px) solid var(--quote-border-colour, var(--rule));
   background: var(--quote-background, transparent);
@@ -162,7 +197,15 @@ th, td {
   padding: var(--table-pad-y, 0.4em) var(--table-pad-x, 0.7em);
   text-align: left;
 }
-th { font-weight: var(--table-header-weight, 600); background: var(--table-header-background, var(--sunken)); }
+th {
+  font-weight: var(--table-header-weight, 600);
+  background: var(--table-header-background, var(--sunken));
+  /* §8.3 Tables → Header Underline. `--table-borders-bottom` is the bottom
+     component of the border-width shorthand above, derived by the mapper: the
+     shorthand can be `1px 0`, which is not a length and cannot be reused as
+     one here. "Follow" therefore reproduces exactly what the grid draws. */
+  border-bottom-width: var(--table-header-underline, var(--table-borders-bottom, 1px));
+}
 tbody tr:nth-child(even) { background: var(--table-zebra, transparent); }
 
 hr {
@@ -174,12 +217,24 @@ hr {
 img {
   max-width: var(--image-max-width, 100%);
   height: auto;
-  margin-inline: var(--image-align, 0);
-  display: block;
   border-radius: var(--image-radius, 0);
+  /* A bare colour in the `border` shorthand resets style to `none` and width
+     to 0, so Images → Border drew nothing at all. Composed the way the code
+     block's border at `pre` is, which was already correct. */
+  border: var(--image-border-width, 1px) solid var(--image-border, transparent);
   box-shadow: var(--image-shadow, none);
 }
-img[src] { border: var(--image-border, none); }
+/* Block-level only where the image *is* the paragraph — which the renderer
+   marks, because CSS cannot ask it: `:only-child` counts element children
+   only, so `p > img:only-child` also matches an image with a sentence wrapped
+   around it, and left every inline image on a line of its own. `display:
+   block` on the bare `img` had put each badge of a badge row on its own line
+   too. Centring needs a block box, so `--image-align` lives here. */
+p.image-block > img,
+figure > img {
+  display: block;
+  margin-inline: var(--image-align, 0);
+}
 /* Caption from alt text (⚙ §8.3): the bridge wraps the image in a figure. */
 figure { margin: 0 0 1.2em; }
 figcaption { font-size: 0.85em; opacity: 0.7; text-align: center; margin-top: 0.4em; }
@@ -211,7 +266,11 @@ img.unresolved {
   overflow-y: hidden;
   padding: 0.25em 0;
 }
-.wikilink { color: var(--wiki-colour, inherit); }
+/* Same fallback as `a:hover`, and for the same reason: a resolved wiki-link
+   with no colour set is a link, and `inherit` would paint it as body prose.
+   Masked today only because §3.4 hard-codes `resolved: false`, so every
+   wiki-link matches the `.broken` rule below (M6 resolves them). */
+.wikilink { color: var(--wiki-colour, var(--link-colour, color-mix(in srgb, currentColor 35%, #3a6fd8))); }
 .wikilink.broken { color: var(--wiki-broken-colour, #c2410c); text-decoration: underline dotted; }
 .footnote-ref a { text-decoration: none; }
 .raw-html { display: contents; }
@@ -318,6 +377,16 @@ body[data-footnotes="margin"] #content aside.footnote { display: none; }
   display: block;
   font-weight: 600;
   margin-bottom: 0.6em;
+}
+/* `list-style-type: symbols(cyclic "*" …)` is not implemented in WebKit, and
+   an unsupported value inside `var()` is invalid at computed-value time — so
+   the property reset to its *initial* `disc` and choosing Symbols turned the
+   numbered notes into bullets. A named counter style is supported, and is a
+   value the property can actually take. */
+@counter-style mdv-footnote-symbols {
+  system: cyclic;
+  symbols: "*" "\2020" "\2021" "\A7";
+  suffix: ". ";
 }
 .footnote-list { padding-left: 1.4em; list-style-type: var(--footnote-marker, decimal); }
 .footnote-list li { margin-bottom: 0.5em; }

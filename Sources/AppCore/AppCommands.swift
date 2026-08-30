@@ -6,8 +6,15 @@ public struct AppCommands: Commands {
     private let settings: SettingsStore
 
     /// §3.5's three modes, kept in the View menu as a shortcut to the setting
-    /// the Settings window now owns (§8.3). It writes to whichever scope that
-    /// window is showing, so the menu can never disagree with it.
+    /// the Settings window now owns (§8.3).
+    ///
+    /// The menu moves whichever value the reader is actually looking at. It
+    /// used to write `settings.scope` — the *Settings window's* selector, which
+    /// nothing in the main window shows: with the window left on "This
+    /// document" the menu created an invisible per-document override, and with
+    /// it on "Global defaults" against a document that already overrode the
+    /// placement it wrote a global the override shadows, so the checkmark
+    /// snapped back and the preview did not move.
     private var footnoteBinding: Binding<FootnotePlacement> {
         Binding(
             get: {
@@ -16,8 +23,10 @@ public struct AppCommands: Commands {
                 ) ?? .endOfDocument
             },
             set: {
-                settings.set("footnotes.placement", .choice($0.rawValue),
-                             scope: settings.scope, for: workspace.activeTab)
+                let tab = workspace.activeTab
+                let scope: SettingScope =
+                    settings.isOverridden("footnotes.placement", for: tab) ? .document : .global
+                settings.set("footnotes.placement", .choice($0.rawValue), scope: scope, for: tab)
             }
         )
     }

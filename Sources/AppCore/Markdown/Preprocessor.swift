@@ -37,6 +37,10 @@ public struct FootnoteDefinition: Sendable, Equatable {
 public struct PreprocessResult: Sendable {
     public let text: String                          // same line count; safe to parse
     public let frontMatter: [(key: String, value: String)]
+    /// The line the closing `---` sits on, or 0 when there is no front matter.
+    /// §7.1 interpolates over a block's *extent*, and the front-matter box is
+    /// the one block whose source span is not derivable from the AST.
+    public let frontMatterEnd: Int
     public let footnoteDefinitions: [FootnoteDefinition]
     public let inlineSpans: [InlineSpan]
     public let displayMath: [DisplayMathBlock]
@@ -70,7 +74,7 @@ public enum Preprocessor {
             }
         }
 
-        let frontMatter = extractFrontMatter(lines, into: &out)
+        let (frontMatter, frontMatterEnd) = extractFrontMatter(lines, into: &out)
         let footnotes = extractFootnoteDefinitions(lines, into: &out)
         var claimed: Set<Int> = []
         let displayMath = extractDisplayMath(lines, into: &out, claiming: &claimed)
@@ -86,6 +90,7 @@ public enum Preprocessor {
         return PreprocessResult(
             text: text,
             frontMatter: frontMatter,
+            frontMatterEnd: frontMatterEnd,
             footnoteDefinitions: footnotes,
             inlineSpans: spans,
             displayMath: displayMath,
@@ -97,10 +102,10 @@ public enum Preprocessor {
 
     static func extractFrontMatter(
         _ lines: [SourceLine], into out: inout [[UInt8]]
-    ) -> [(key: String, value: String)] {
+    ) -> (pairs: [(key: String, value: String)], close: Int) {
         // Validated by the same rule the lexer used, so the two never disagree
         // about whether a leading `---` opened front matter or a thematic break.
-        guard let close = LineScanner.frontMatterClose(lines.map(\.text)) else { return [] }
+        guard let close = LineScanner.frontMatterClose(lines.map(\.text)) else { return ([], 0) }
 
         var pairs: [(key: String, value: String)] = []
         for line in lines where line.number > 1 && line.number < close {
@@ -118,7 +123,7 @@ public enum Preprocessor {
         // Blank the whole block, fences included — line count is preserved, so
         // every SourceRange still indexes the real file.
         for number in 1...close { out[number - 1] = [] }
-        return pairs
+        return (pairs, close)
     }
 
     // MARK: - Step 2: footnote definitions

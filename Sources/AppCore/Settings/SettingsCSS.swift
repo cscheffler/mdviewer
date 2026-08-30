@@ -32,10 +32,37 @@ public enum SettingsCSS {
 
     /// A few settings drive two properties that cannot share one value.
     private static func derive(_ out: inout [String: String], from values: [String: SettingValue]) {
+        // One appearance for the whole page (§11). With the theme on Automatic
+        // an explicitly chosen page colour still settles it, so `color-scheme` —
+        // and with it the canvas, `CanvasText` and every unset colour — resolves
+        // against the same value the syntax stylesheet is chosen by.
+        switch resolvedTheme(from: values) {
+        case "light": out["--theme"] = "light"
+        case "dark": out["--theme"] = "dark"
+        default: break              // `page.theme` already emitted `light dark`
+        }
         // "Hover" and "never" both mean no underline at rest, so the resting
         // value alone cannot tell the hover rule which of them is in force.
         if case .choice(let c)? = values["links.underline"] {
             out["--link-underline-hover"] = (c == "never") ? "none" : "underline"
+        }
+        // Section numbering nests: h3 and h4 need their own `content`, and one
+        // flag cannot be three property values.
+        if case .flag(true)? = values["headings.numbering"] {
+            out["--heading-numbering-3"] = "counter(h2) \".\" counter(h3) \". \""
+            out["--heading-numbering-4"] =
+                "counter(h2) \".\" counter(h3) \".\" counter(h4) \". \""
+        } else {
+            out["--heading-numbering-3"] = "\"\""
+            out["--heading-numbering-4"] = "\"\""
+        }
+        // The header underline's "follow" case has to reproduce the *bottom*
+        // component of the border-width shorthand, and `1px 0` is not something
+        // a `border-bottom-width` can be given. So the bottom is derived here,
+        // where the borders choice is in hand.
+        if case .choice(let borders)? = values["tables.borders"] {
+            out["--table-borders-bottom"] =
+                borders == "none" ? "0" : "var(--table-border-width, 1px)"
         }
         // A square checkbox is not one property but four, and CSS has no way to
         // apply a *block* of rules conditionally — so the choice is spread over
@@ -46,6 +73,61 @@ public enum SettingsCSS {
             out["--task-checkbox-border"] =
                 "1.5px solid color-mix(in srgb, currentColor 45%, transparent)"
             out["--task-checkbox-tick"] = "\"\\2713\""
+        }
+    }
+
+    /// The one appearance everything resolves against (§11): `light`, `dark`,
+    /// or `auto` for "follow the system".
+    ///
+    /// It is not just `page.theme`. `color-scheme` decides what the canvas,
+    /// `CanvasText` and every unset colour resolve to, but `prefers-color-scheme`
+    /// — which selects the syntax stylesheet — reads the *system* appearance, so
+    /// the two could disagree and did: forcing the page light on a dark Mac left
+    /// GitHub Dark's #c9d1d9 on the light code surface at about 1.35:1.
+    ///
+    /// An explicitly chosen page background is itself a statement of
+    /// appearance, and the pair is one pair rather than one per theme: setting
+    /// only Background to white on a dark Mac left white text on it. Rather
+    /// than freeze a second colour the reader did not choose, the background's
+    /// own lightness decides which appearance the page is in, which is what
+    /// `color-scheme` then resolves the *text* colour against.
+    public static func resolvedTheme(from values: [String: SettingValue]) -> String {
+        if case .choice(let theme)? = values["page.theme"], theme == "light" || theme == "dark" {
+            return theme
+        }
+        if case .colour(let hex)? = values["page.background"], let light = lightness(of: hex) {
+            return light < 0.5 ? "dark" : "light"
+        }
+        if case .colour(let hex)? = values["page.foreground"], let light = lightness(of: hex) {
+            return light < 0.5 ? "light" : "dark"
+        }
+        return "auto"
+    }
+
+    /// Relative luminance, near enough: the decision is light-or-dark, not a
+    /// contrast ratio, so the sRGB transfer function is not worth the arithmetic.
+    private static func lightness(of hex: String) -> Double? {
+        var text = hex.trimmingCharacters(in: .whitespaces)
+        guard text.hasPrefix("#") else { return nil }
+        text.removeFirst()
+        guard text.count == 6, let value = UInt32(text, radix: 16) else { return nil }
+        let r = Double((value >> 16) & 0xFF) / 255
+        let g = Double((value >> 8) & 0xFF) / 255
+        let b = Double(value & 0xFF) / 255
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// Which highlight.js stylesheet the page should apply, given that
+    /// `prefers-color-scheme` cannot see a forced page theme (§11).
+    /// `auto` means "leave it to the media queries", and is only reachable when
+    /// the page itself is following the system.
+    public static func syntaxSheet(from values: [String: SettingValue]) -> String {
+        let chosen = values["code.theme"]?.string ?? "auto"
+        guard chosen == "auto" else { return chosen }
+        return switch resolvedTheme(from: values) {
+        case "light": "github"
+        case "dark": "github-dark"
+        default: "auto"
         }
     }
 
@@ -141,10 +223,27 @@ public enum SettingsCSS {
             // is `none`, so emitting the bare choice erased the checkbox.
             return c == "square" ? "none" : "auto"
         case "footnote-marker":
+            // `symbols()` is not implemented in WebKit and, being invalid at
+            // computed-value time, reset `list-style-type` to `disc` rather
+            // than being ignored — the same trap as `task-checkbox` above.
+            // base.css declares the counter style this names.
             return switch c {
             case "letter": "lower-alpha"
-            case "symbol": "symbols(cyclic \"*\" \"†\" \"‡\" \"§\")"
+            case "symbol": "mdv-footnote-symbols"
             default: "decimal"
+            }
+        case "list-marker-style":
+            // "auto" emits *nothing*, so base.css's per-level fallbacks keep
+            // the browser's disc / circle / square nesting. Any other choice is
+            // already the CSS keyword.
+            return c == "auto" ? nil : c
+        case "table-header-underline":
+            return switch c {
+            case "none": "0"
+            case "thin": "1px"
+            case "medium": "2px"
+            case "thick": "3px"
+            default: "var(--table-borders-bottom, var(--table-border-width, 1px))"
             }
         case "rule-style":
             return c            // solid | dashed | dotted
