@@ -16,7 +16,11 @@ enum SourceTheme {
     }
 
     static let heading    = dynamic(light: #colorLiteral(red: 0.05, green: 0.28, blue: 0.63, alpha: 1), dark: #colorLiteral(red: 0.53, green: 0.75, blue: 1.00, alpha: 1))
-    static let marker     = NSColor.tertiaryLabelColor
+    /// Not `tertiaryLabelColor`: composited over `textBackgroundColor` that
+    /// measured 1.88:1 in light and 2.26:1 in dark, and this colour carries
+    /// heading hashes, emphasis markers, fence markers, table pipes, delimiter
+    /// rows and link URLs — content, not chrome, so §11's 3:1 floor applies.
+    static let marker     = dynamic(light: #colorLiteral(red: 0.50, green: 0.50, blue: 0.53, alpha: 1), dark: #colorLiteral(red: 0.58, green: 0.58, blue: 0.61, alpha: 1))
     static let code       = dynamic(light: #colorLiteral(red: 0.65, green: 0.20, blue: 0.13, alpha: 1), dark: #colorLiteral(red: 0.95, green: 0.62, blue: 0.51, alpha: 1))
     static let codeBack   = dynamic(light: NSColor.black.withAlphaComponent(0.045),
                                     dark: NSColor.white.withAlphaComponent(0.07))
@@ -27,6 +31,8 @@ enum SourceTheme {
     static let maths      = dynamic(light: #colorLiteral(red: 0.08, green: 0.45, blue: 0.47, alpha: 1), dark: #colorLiteral(red: 0.44, green: 0.85, blue: 0.86, alpha: 1))
     static let footnote   = dynamic(light: #colorLiteral(red: 0.51, green: 0.26, blue: 0.55, alpha: 1), dark: #colorLiteral(red: 0.85, green: 0.66, blue: 0.90, alpha: 1))
     static let metadata   = NSColor.secondaryLabelColor
+    /// A checked box reads as done rather than as one more list marker (§5.1).
+    static let taskDone   = dynamic(light: #colorLiteral(red: 0.06, green: 0.44, blue: 0.27, alpha: 1), dark: #colorLiteral(red: 0.40, green: 0.85, blue: 0.62, alpha: 1))
     static let hardBreak  = dynamic(light: #colorLiteral(red: 0.72, green: 0.38, blue: 0.03, alpha: 1).withAlphaComponent(0.25),
                                     dark: #colorLiteral(red: 0.96, green: 0.71, blue: 0.35, alpha: 1).withAlphaComponent(0.3))
 
@@ -40,14 +46,29 @@ enum SourceTheme {
         }
     }
 
+    /// Derived once. `NSFontManager.convert` is not cheap, and the highlighter
+    /// asks for these on every token of every line it paints (§12).
+    static let bold = NSFont.monospacedSystemFont(ofSize: Editor.baseFont.pointSize, weight: .bold)
+    static let italic = NSFontManager.shared.convert(Editor.baseFont, toHaveTrait: .italicFontMask)
+    static let boldItalic = NSFontManager.shared.convert(bold, toHaveTrait: .italicFontMask)
+
+    private static var cache: [TokenKind: [NSAttributedString.Key: Any]] = [:]
+
     /// Attributes layered over `Editor.baseAttributes`. Returning only what
     /// differs is what lets the highlighter reset a line to base and then add,
     /// without ever naming a colour for "no token here".
+    ///
+    /// Memoised: the dictionaries hold semantic and dynamic colours, which
+    /// re-resolve per appearance when they are *drawn*, so caching them cannot
+    /// pin the pane to one appearance (§11).
     static func attributes(for kind: TokenKind) -> [NSAttributedString.Key: Any] {
-        let bold = NSFont.monospacedSystemFont(ofSize: Editor.baseFont.pointSize, weight: .bold)
-        let italic = NSFontManager.shared.convert(Editor.baseFont, toHaveTrait: .italicFontMask)
-        let boldItalic = NSFontManager.shared.convert(bold, toHaveTrait: .italicFontMask)
+        if let cached = cache[kind] { return cached }
+        let built = build(kind)
+        cache[kind] = built
+        return built
+    }
 
+    private static func build(_ kind: TokenKind) -> [NSAttributedString.Key: Any] {
         switch kind {
         case .heading:        return [.foregroundColor: heading, .font: bold]
         case .headingMarker:  return [.foregroundColor: marker, .font: bold]
@@ -68,7 +89,8 @@ enum SourceTheme {
         case .wikiMarker:     return [.foregroundColor: marker]
         case .wikiLink:       return [.foregroundColor: wiki]
         case .listMarker:     return [.foregroundColor: list, .font: bold]
-        case .taskBox:        return [.foregroundColor: list]
+        case .taskBox(let checked):
+                              return [.foregroundColor: checked ? taskDone : list, .font: bold]
         case .quoteMarker:    return [.foregroundColor: quote, .font: bold]
         case .callout(let k): return [.foregroundColor: accent(k), .font: bold]
         case .tableStructure: return [.foregroundColor: marker]

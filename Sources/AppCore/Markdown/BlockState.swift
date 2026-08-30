@@ -146,7 +146,11 @@ public enum LineScanner {
             state.block = .htmlBlock
             state.paragraphOpen = false
         } else {
-            state.paragraphOpen = opensParagraph(line, trimmed: trimmed, thematicBreak: thematicBreak)
+            // A setext underline closes the paragraph it heads rather than
+            // continuing it, so what follows is measured against a heading.
+            let setext = state.paragraphOpen && isSetextUnderline(line)
+            state.paragraphOpen = !setext
+                && opensParagraph(line, trimmed: trimmed, thematicBreak: thematicBreak)
         }
         return .none
     }
@@ -245,10 +249,24 @@ public enum LineScanner {
         return .fence(marker: marker, length: length, indent: indent)
     }
 
+    /// Newlines are trimmed as well as spaces: `split` never leaves a
+    /// terminator in a line, but the source pane's line model is built over
+    /// `NSTextStorage` and a stray CR there used to leave a CRLF fence
+    /// permanently open, painting the rest of the file as code (§5.2).
     static func closesFence(_ line: String, marker: Character, length: Int) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.allSatisfy({ $0 == marker }) else { return false }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0 == marker }) else { return false }
         return trimmed.count >= length
+    }
+
+    /// `===` or `---` directly under a paragraph line, which turns that line
+    /// into a heading (§5.1). Line-local code cannot see the paragraph, so the
+    /// caller supplies it from `ScanState.paragraphOpen`.
+    static func isSetextUnderline(_ line: String) -> Bool {
+        guard indentWidth(line) <= 3 else { return false }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let marker = trimmed.first, marker == "=" || marker == "-" else { return false }
+        return trimmed.allSatisfy { $0 == marker }
     }
 
     static func isThematicBreak(_ trimmed: String) -> Bool {

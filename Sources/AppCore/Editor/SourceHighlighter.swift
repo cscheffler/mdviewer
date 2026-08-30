@@ -18,145 +18,361 @@ final class SourceHighlighter {
     private var lineStarts: [Int] = []
     private var frontMatterEnd: Int?
 
-    /// Lines past the visible range are settled across later run-loop turns, so
-    /// a fence toggled at line 1 of a huge file repaints what the user can see
-    /// immediately and finishes quietly (§5.2).
+    /// The storage length `lineStarts` was built for. Every edit says how much
+    /// it changed the length; when that does not add up, edits were made with
+    /// no editor bound and splicing would misalign every line below.
+    private var modelLength = -1
+
+    /// The first line that may not carry current attributes — a watermark, not
+    /// a leftover. Lines past the visible range are settled across later
+    /// run-loop turns (§5.2), and an edit that lands while that is still
+    /// running must not lose the knowledge that the tail was never painted:
+    /// converging proves the states below match, not that anything drew them.
     private var pendingFrom: Int?
     private var settleTask: Task<Void, Never>?
+
+    /// Whether any line is still waiting to be painted off-screen (§5.2).
+    var hasPendingLines: Bool { pendingFrom != nil }
 
     /// Lines repainted by the most recent synchronous pass. The convergence
     /// rule of §5.2 is only worth having if it actually stops early, and that
     /// is invisible from the outside without this.
     private(set) var linesScannedLastPass = 0
 
+    /// How long one off-screen chunk may hold the main actor before yielding:
+    /// half a frame at 60 Hz. A fixed line count cannot bound this — 500 lines
+    /// of prose and 500 lines of a wide table are two orders of magnitude
+    /// apart — and the §12 keystroke budget is the whole frame, not this (§5.2).
+    private static let settleBudget: UInt64 = 8_000_000  // ns
+
     // MARK: - Entry points
 
+    /// Whether the next `rebuild` repaints or reuses what is already in the
+    /// storage. `Editor` asks before stamping the base attributes on: that
+    /// flattens the storage to one run, which would wipe the very colouring
+    /// the cache exists to keep across a tab switch (§2.4, §5).
+    func needsFullPass(for storage: NSTextStorage) -> Bool {
+        states.isEmpty || modelLength != storage.length
+    }
+
     func rebuild(_ storage: NSTextStorage, visible: NSRange) {
-        states = []
-        refresh(storage, editedAt: nil, visible: visible, batching: true)
+        linesScannedLastPass = 0
+        guard needsFullPass(for: storage) else {
+            // The document is unchanged and already painted, so a tab switch
+            // costs nothing (§2.4) — but a tail the first pass never reached
+            // still has to be finished.
+            if pendingFrom != nil { scheduleSettle(storage) }
+            return
+        }
+        settleTask?.cancel()
+        let text = storage.string as NSString
+        lineStarts = Self.lineStarts(in: text)
+        modelLength = text.length
+        states = Array(repeating: nil, count: lineStarts.count)
+        if !states.isEmpty { states[0] = LineScanner.ScanState() }
+        frontMatterEnd = Self.frontMatterClose(text, starts: lineStarts)
+        pendingFrom = lineStarts.isEmpty ? nil : 0
+        scan(from: 0, through: 0, stopAfter: lastVisibleLine(visible, in: text),
+             storage: storage, text: text, batching: true)
     }
 
     /// Called from `didProcessEditing`, which is already inside the storage's
     /// own transaction — opening another there is not allowed.
-    func edited(_ storage: NSTextStorage, range: NSRange, visible: NSRange) {
-        refresh(storage, editedAt: range.location, visible: visible, batching: false)
+    ///
+    /// `range` is the *whole* edited range, not just where it started: a paste
+    /// rewrites every line it covers, and a scan that treats only the first of
+    /// them as edited converges inside its own edit and leaves the rest of the
+    /// pasted text unpainted (§5.2).
+    func edited(
+        _ storage: NSTextStorage, range: NSRange, changeInLength delta: Int, visible: NSRange
+    ) {
+        let text = storage.string as NSString
+        guard !states.isEmpty, !lineStarts.isEmpty, modelLength + delta == text.length,
+              range.location <= modelLength, NSMaxRange(range) <= text.length
+        else {
+            states = []
+            rebuild(storage, visible: visible)
+            return
+        }
+        refresh(storage, text: text, edit: range, delta: delta, visible: visible)
+    }
+
+    /// Drops the cache. `Document.replaceText` swaps the whole buffer for an
+    /// external reload (§9.3) — the one edit that can happen while no editor
+    /// is bound, and so the one the splice above never sees.
+    func invalidate() {
+        settleTask?.cancel()
+        states = []
+        lineStarts = []
+        frontMatterEnd = nil
+        modelLength = -1
+        pendingFrom = nil
     }
 
     // MARK: - The pass
 
-    private func refresh(_ storage: NSTextStorage, editedAt: Int?, visible: NSRange, batching: Bool) {
+    private func refresh(
+        _ storage: NSTextStorage, text: NSString, edit: NSRange, delta: Int, visible: NSRange
+    ) {
         settleTask?.cancel()
-        let text = storage.string as NSString
 
-        let previousCount = lineStarts.count
-        lineStarts = Self.lineStarts(in: text)
-        frontMatterEnd = Self.frontMatterClose(text, starts: lineStarts)
+        let firstEdited = lineIndex(containing: min(edit.location, max(modelLength - 1, 0)))
+        // The line above the edit anchors the splice. Its start is the one
+        // position a CRLF joined across the edit could otherwise invalidate,
+        // and starting the scan there is also what repaints a setext title
+        // whose underline was just typed or deleted (§5.1).
+        let anchor = max(0, firstEdited - 1)
+        let newEnd = NSMaxRange(edit)
+        let oldEnd = newEnd - delta
 
-        let editedLine = editedAt.map { lineIndex(containing: $0) } ?? 0
-        realignStates(previousCount: previousCount, editedLine: editedLine)
+        var inserted: [Int] = []
+        Self.appendStarts(text, after: lineStarts[anchor], through: newEnd, into: &inserted)
 
-        let lastVisible = lineIndex(containing: min(NSMaxRange(visible), max(text.length - 1, 0)))
-        scan(from: editedLine, editedLine: editedLine, stopAfter: max(lastVisible, editedLine),
-             storage: storage, text: text, batching: batching)
+        var dropEnd = anchor + 1
+        while dropEnd < lineStarts.count, lineStarts[dropEnd] <= oldEnd { dropEnd += 1 }
+
+        lineStarts.replaceSubrange((anchor + 1)..<dropEnd, with: inserted)
+        states.replaceSubrange((anchor + 1)..<dropEnd,
+                               with: Array(repeating: LineScanner.ScanState?.none,
+                                           count: inserted.count))
+        for index in (anchor + 1 + inserted.count)..<lineStarts.count {
+            lineStarts[index] += delta
+        }
+        modelLength = text.length
+
+        // Every line the edit rewrote, so the convergence rule cannot stop
+        // inside the edit itself — nor, when the edit added no line break at
+        // all, one line above it.
+        let lastEdited = min(max(firstEdited, anchor + inserted.count), lineStarts.count - 1)
+
+        var first = anchor
+        var through = lastEdited
+        let previousFrontMatter = frontMatterEnd
+        if firstEdited < LineScanner.frontMatterScanLimit {
+            frontMatterEnd = Self.frontMatterClose(text, starts: lineStarts)
+        }
+        if frontMatterEnd != previousFrontMatter {
+            // The block's extent decides how every line inside it is painted,
+            // and the lines *above* the edit are as affected as the ones
+            // below. Front matter is bounded, so restarting at line 0 is cheap.
+            first = 0
+            through = max(through,
+                          min(max(previousFrontMatter ?? 0, frontMatterEnd ?? 0),
+                              lineStarts.count - 1))
+        }
+
+        scan(from: first, through: through, stopAfter: lastVisibleLine(visible, in: text),
+             storage: storage, text: text, batching: false)
     }
 
-    /// Inserting or deleting lines shifts every cached state after the edit, so
-    /// the tail is spliced rather than left misaligned — comparing against a
-    /// state that belongs to a different line would stop the scan early and
-    /// leave the rest of the document stale.
-    private func realignStates(previousCount: Int, editedLine: Int) {
-        let delta = lineStarts.count - previousCount
-        if states.isEmpty {
-            states = Array(repeating: nil, count: lineStarts.count)
-            states.indices.first.map { states[$0] = LineScanner.ScanState() }
-            return
-        }
-        if delta > 0 {
-            states.insert(contentsOf: Array(repeating: nil, count: delta),
-                          at: min(editedLine + 1, states.count))
-        } else if delta < 0 {
-            let from = min(editedLine + 1, states.count)
-            let to = min(from - delta, states.count)
-            states.removeSubrange(from..<to)
-        }
-        if states.count < lineStarts.count {
-            states.append(contentsOf: Array(repeating: nil, count: lineStarts.count - states.count))
-        } else if states.count > lineStarts.count {
-            states.removeSubrange(lineStarts.count..<states.count)
-        }
-    }
-
+    /// Paints from `first` until the carried state matches a known cached one
+    /// past `through`, the visible range runs out, or the document ends.
     private func scan(
-        from first: Int, editedLine: Int, stopAfter: Int,
-        storage: NSTextStorage, text: NSString, batching: Bool
+        from first: Int, through lastEdited: Int, stopAfter: Int, deadline: UInt64? = nil,
+        storage: NSTextStorage, text: NSString, batching: Bool, arming: Bool = true
     ) {
         guard !lineStarts.isEmpty, first < lineStarts.count else { return }
+        // A line spliced in by an edit — or one the settle pass has not reached
+        // yet — has no state, so back up to the last line that has one:
+        // starting from a default state would paint the inside of a fenced
+        // block as prose.
+        var known = first
+        while known > 0, states[known] == nil { known -= 1 }
+
         linesScannedLastPass = 0
         if batching { storage.beginEditing() }
-        defer { if batching { storage.endEditing() } }
 
-        var carry = states[first] ?? LineScanner.ScanState()
-        var line = first
+        var carry = states[known] ?? LineScanner.ScanState()
+        // Catching up costs the state machine, not the painter: those lines
+        // are the settle pass's to draw, and a keystroke must not pay for how
+        // far the last pass happened to get (§12).
+        while known < first {
+            states[known] = carry
+            _ = LineScanner.step(&carry, line: text.substring(with: lineRange(known, in: text)),
+                                 insideFrontMatter: frontMatterEnd.map { known < $0 } ?? false)
+            known += 1
+        }
 
-        while line < lineStarts.count {
+        let start = first
+        var line = start
+        var last = start
+        var converged = false
+        var reachedEnd = false
+
+        while true {
             states[line] = carry
             let range = lineRange(line, in: text)
             let body = text.substring(with: range)
+            let paragraphOpen = carry.paragraphOpen
             let entry = LineScanner.step(&carry, line: body,
                                          insideFrontMatter: frontMatterEnd.map { line < $0 } ?? false)
-            paint(body, entry: entry, at: range, in: storage)
+            let tokens = MarkdownTokenizer.tokens(for: body, state: entry,
+                                                  paragraphOpen: paragraphOpen)
+            apply(tokens, body: range, extent: lineExtent(line, in: text), in: storage)
+            // A setext underline turns the line above it into a heading, which
+            // a line-local tokenizer cannot see when that line is scanned.
+            if paragraphOpen, entry.isNone, line > 0, LineScanner.isSetextUnderline(body) {
+                repaintSetextTitle(above: line, in: storage, text: text)
+            }
+            last = line
             linesScannedLastPass += 1
 
             let next = line + 1
-            guard next < lineStarts.count else { break }
+            guard next < lineStarts.count else { reachedEnd = true; break }
 
             // Convergence: past the edit, and the carried state matches a
-            // *known* cached one, so nothing below can have changed.
-            if next > editedLine, let cached = states[next], cached == carry { break }
+            // *known* cached one, so nothing below can have changed — unless
+            // the next line is a setext underline, whose painting reaches back
+            // to the line just painted.
+            if next > lastEdited, let cached = states[next], cached == carry,
+               !(carry.paragraphOpen
+                 && LineScanner.isSetextUnderline(text.substring(with: lineRange(next, in: text)))) {
+                converged = true
+                break
+            }
             states[next] = carry
             line = next
-
-            if line > stopAfter {
-                pendingFrom = line
-                scheduleSettle(storage)
+            if line > stopAfter { break }
+            if let deadline, line & 0x3F == 0, DispatchTime.now().uptimeNanoseconds > deadline {
                 break
             }
         }
+
+        if batching { storage.endEditing() }
+
+        // Where the painted prefix now ends.
+        //
+        // Convergence proves the states below match, not that anything ever
+        // drew them: on a document whose tail was never painted it must go on
+        // painting, or that tail stays in unattributed 12-point Helvetica for
+        // good — there is no scroll hook to rescue it (§5.2). Only a pass that
+        // began with nothing outstanding may stop on convergence.
+        let previous = pendingFrom
+        let reached = last + 1
+        if let previous, previous < start {
+            pendingFrom = previous                  // a gap above this pass survives it
+        } else if previous == nil, converged || reachedEnd {
+            pendingFrom = nil                       // everything below is painted and consistent
+        } else {
+            pendingFrom = reached < lineStarts.count ? reached : nil
+        }
+        // The settle pass loops on its own; re-arming from inside it would
+        // cancel the very task that is running.
+        if arming, pendingFrom != nil { scheduleSettle(storage) }
     }
 
-    private func paint(_ body: String, entry: BlockState, at range: NSRange, in storage: NSTextStorage) {
-        storage.setAttributes(Editor.baseAttributes, range: range)
-        for token in MarkdownTokenizer.tokens(for: body, state: entry) {
-            let absolute = NSRange(location: range.location + token.range.location,
-                                   length: token.range.length)
-            guard NSMaxRange(absolute) <= NSMaxRange(range) else { continue }
-            storage.addAttributes(SourceTheme.attributes(for: token.kind), range: absolute)
+    /// Repaints the paragraph line above a setext underline as the heading it
+    /// turns out to be (§5.1).
+    private func repaintSetextTitle(above line: Int, in storage: NSTextStorage, text: NSString) {
+        let body = lineRange(line - 1, in: text)
+        let extent = lineExtent(line - 1, in: text)
+        apply(MarkdownTokenizer.setextTitleTokens(for: text.substring(with: body)),
+              body: body, extent: extent, in: storage)
+    }
+
+    /// One `setAttributes` per run, over runs that partition the line.
+    ///
+    /// The tokens overlap — a heading's text is one token, its emphasis
+    /// another — so they are merged into one dictionary per run first. Layering
+    /// them with `addAttributes` instead splits the storage's run array once
+    /// per token, which is quadratic in the runs it already holds: that is
+    /// where a 5 MB tab switch spent four seconds (§12).
+    private func apply(
+        _ tokens: [SourceToken], body: NSRange, extent: NSRange, in storage: NSTextStorage
+    ) {
+        // The empty line a trailing terminator leaves behind holds no
+        // characters to attribute.
+        guard extent.length > 0 else { return }
+        if tokens.isEmpty {
+            storage.setAttributes(Editor.baseAttributes, range: extent)
+            return
+        }
+
+        var cuts: [Int] = [0, body.length]
+        for token in tokens {
+            cuts.append(min(max(token.range.location, 0), body.length))
+            cuts.append(min(max(NSMaxRange(token.range), 0), body.length))
+        }
+        cuts.sort()
+
+        var index = 0
+        while index + 1 < cuts.count {
+            let from = cuts[index]
+            let to = cuts[index + 1]
+            index += 1
+            guard to > from else { continue }
+            var attributes = Editor.baseAttributes
+            for token in tokens
+            where token.range.location <= from && NSMaxRange(token.range) >= to {
+                attributes.merge(SourceTheme.attributes(for: token.kind)) { _, new in new }
+            }
+            storage.setAttributes(attributes,
+                                  range: NSRange(location: body.location + from, length: to - from))
+        }
+
+        // The terminator carries base attributes and nothing else: a code
+        // background would otherwise stretch to the trailing edge, and a
+        // character with no font at all falls back to 12-point Helvetica and
+        // changes the line's height (§5).
+        let tail = NSMaxRange(body)
+        if NSMaxRange(extent) > tail {
+            storage.setAttributes(Editor.baseAttributes,
+                                  range: NSRange(location: tail, length: NSMaxRange(extent) - tail))
         }
     }
 
     /// Finishes off-screen lines in chunks, yielding between them.
     private func scheduleSettle(_ storage: NSTextStorage) {
+        settleTask?.cancel()
         settleTask = Task { [weak self, weak storage] in
             while true {
                 await Task.yield()
                 guard !Task.isCancelled, let self, let storage,
                       let from = self.pendingFrom else { return }
-                let text = storage.string as NSString
                 guard from < self.lineStarts.count else { self.pendingFrom = nil; return }
-                self.pendingFrom = nil
-                self.scan(from: from, editedLine: from - 1,
-                          stopAfter: min(from + 500, self.lineStarts.count),
-                          storage: storage, text: text, batching: true)
-                if self.pendingFrom == nil { return }
+                let text = storage.string as NSString
+                // No convergence rule here: matching states prove the lines
+                // below are consistent, not that anything ever drew them —
+                // and drawing them is precisely this pass's job (§5.2).
+                self.scan(from: from, through: self.lineStarts.count,
+                          stopAfter: self.lineStarts.count,
+                          deadline: DispatchTime.now().uptimeNanoseconds + Self.settleBudget,
+                          storage: storage, text: text, batching: true, arming: false)
+                // Stopping where it started would spin the main actor for as
+                // long as the document is open; there is nothing more this can
+                // do for those lines.
+                if self.pendingFrom == nil || self.pendingFrom == from {
+                    self.pendingFrom = nil
+                    return
+                }
             }
         }
     }
 
     // MARK: - Line geometry
 
+    /// The line's text, without its terminator.
     private func lineRange(_ index: Int, in text: NSString) -> NSRange {
+        Self.lineRange(index, starts: lineStarts, in: text)
+    }
+
+    /// The line's text *and* its terminator — what the paint has to cover, so
+    /// that no character in the document is left without base attributes.
+    private func lineExtent(_ index: Int, in text: NSString) -> NSRange {
         let start = lineStarts[index]
-        let end = index + 1 < lineStarts.count ? lineStarts[index + 1] - 1 : text.length
+        let end = index + 1 < lineStarts.count ? lineStarts[index + 1] : text.length
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    static func lineRange(_ index: Int, starts: [Int], in text: NSString) -> NSRange {
+        let start = starts[index]
+        var end = index + 1 < starts.count ? starts[index + 1] : text.length
+        // Terminators are excluded: CRLF is two units, a lone LF or CR one,
+        // and the final line has none.
+        if index + 1 < starts.count {
+            if end > start, text.character(at: end - 1) == 0x0A { end -= 1 }
+            if end > start, text.character(at: end - 1) == 0x0D { end -= 1 }
+        }
         return NSRange(location: start, length: max(0, end - start))
     }
 
@@ -170,32 +386,85 @@ final class SourceHighlighter {
         return max(0, low)
     }
 
+    /// Clamped to the length rather than the last character, so that a
+    /// viewport reaching the end of the buffer includes the empty line a
+    /// trailing terminator leaves behind — otherwise a fully painted document
+    /// still reports work outstanding for ever.
+    private func lastVisibleLine(_ visible: NSRange, in text: NSString) -> Int {
+        lineIndex(containing: min(NSMaxRange(visible), text.length))
+    }
+
+    /// Every line start in the text.
+    ///
+    /// Breaks on LF, CRLF and a lone CR, the same three `LineScanner.split`
+    /// honours. Splitting on LF alone left a CR inside the line body, where it
+    /// stopped a CRLF fence from ever closing and painted the rest of the file
+    /// as code — while the preview, which uses the scanner, disagreed (§13).
     static func lineStarts(in text: NSString) -> [Int] {
         var starts = [0]
-        var cursor = 0
-        while cursor < text.length {
-            let found = text.range(of: "\n", options: [],
-                                   range: NSRange(location: cursor, length: text.length - cursor))
-            guard found.location != NSNotFound else { break }
-            starts.append(found.location + 1)
-            cursor = found.location + 1
-        }
+        appendStarts(text, after: 0, through: text.length, into: &starts)
         return starts
     }
 
-    /// The line index one past the closing fence, or nil when line 1 does not
-    /// open front matter.
-    static func frontMatterClose(_ text: NSString, starts: [Int]) -> Int? {
-        guard let first = starts.first else { return nil }
-        let firstEnd = starts.count > 1 ? starts[1] - 1 : text.length
-        guard text.substring(with: NSRange(location: first, length: firstEnd - first)) == "---"
-        else { return nil }
+    /// Appends every line start strictly after `lo` and at most `hi`.
+    ///
+    /// Chunked through `getCharacters`: one Objective-C message per character
+    /// costs more than the scan itself on a multi-megabyte document.
+    static func appendStarts(_ text: NSString, after lo: Int, through hi: Int, into out: inout [Int]) {
+        let end = min(hi, text.length)
+        guard lo < end else { return }
+        var buffer = [unichar](repeating: 0, count: 8192)
+        var cursor = lo
+        // The LF of a CRLF, which is not a break of its own.
+        var skip = -1
 
-        for index in 1..<starts.count {
-            let end = index + 1 < starts.count ? starts[index + 1] - 1 : text.length
-            let body = text.substring(with: NSRange(location: starts[index], length: end - starts[index]))
-            if body == "---" || body == "..." { return index + 1 }
+        while cursor < end {
+            let count = min(buffer.count, end - cursor)
+            let chunkStart = cursor
+            buffer.withUnsafeMutableBufferPointer { raw in
+                let base = raw.baseAddress!
+                text.getCharacters(base, range: NSRange(location: chunkStart, length: count))
+                var index = 0
+                while index < count {
+                    let unit = base[index]
+                    if unit == 0x0A {
+                        let position = chunkStart + index
+                        if position != skip, position + 1 <= hi { out.append(position + 1) }
+                    } else if unit == 0x0D {
+                        let position = chunkStart + index
+                        let following = position + 1 < text.length
+                            ? text.character(at: position + 1) : 0
+                        if following == 0x0A {
+                            skip = position + 1
+                            if position + 2 <= hi { out.append(position + 2) }
+                        } else if position + 1 <= hi {
+                            out.append(position + 1)
+                        }
+                    }
+                    index += 1
+                }
+            }
+            cursor += count
         }
-        return nil
+    }
+
+    /// The 1-indexed closing line of a valid front-matter block, or nil.
+    ///
+    /// `LineScanner`'s decision, not a second one that can disagree with it:
+    /// its `looksLikeFrontMatter` validation is what keeps a document opening
+    /// with a thematic break from greying everything down to the next `---` as
+    /// metadata, and its 200-line limit is what keeps an unclosed `---` from
+    /// costing a full-file scan on every keystroke (§13).
+    static func frontMatterClose(_ text: NSString, starts: [Int]) -> Int? {
+        guard !starts.isEmpty,
+              text.substring(with: lineRange(0, starts: starts, in: text)) == "---"
+        else { return nil }
+        let limit = min(starts.count, LineScanner.frontMatterScanLimit)
+        var bodies: [String] = ["---"]
+        bodies.reserveCapacity(limit)
+        for index in 1..<limit {
+            bodies.append(text.substring(with: lineRange(index, starts: starts, in: text)))
+        }
+        return LineScanner.frontMatterClose(bodies)
     }
 }

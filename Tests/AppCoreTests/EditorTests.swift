@@ -187,7 +187,12 @@ struct EditorTests {
     /// editor's, stamped on per bind because one editor serves every tab.
     @Test("Every character carries the base attributes, bound or typed")
     func baseAttributesReachEveryDocument() {
-        let first = Document(file: TextFile(text: "already here"))
+        // More lines than the highlighter paints synchronously: with no window
+        // there is no viewport, so everything past the first line is left to
+        // the settle pass (§5.2) and only the floor covers it in the meantime.
+        let first = Document(
+            file: TextFile(text: "already here\n" + (1...50).map { "line \($0)\n" }.joined())
+        )
         let editor = Editor(document: first)
 
         var covered = 0
@@ -212,6 +217,24 @@ struct EditorTests {
         #expect(second.storage.attribute(.foregroundColor,
                                          at: second.storage.length - 1,
                                          effectiveRange: nil) as? NSColor == NSColor.textColor)
+
+        // A real viewport paints only the lines it can see (§5.2), and the
+        // rest are the settle pass's — which has not run yet. Under them there
+        // is nothing but the floor.
+        let long = Document(file: TextFile(text: (1...500).map { "line \($0)\n" }.joined()))
+        editor.scrollView.frame = NSRect(x: 0, y: 0, width: 400, height: 120)
+        editor.textView.layoutSubtreeIfNeeded()
+        editor.bind(to: long, selection: NSRange(location: 0, length: 0))
+
+        var attributed = 0
+        long.storage.enumerateAttributes(
+            in: NSRange(location: 0, length: long.storage.length)
+        ) { attributes, range, _ in
+            guard attributes[.foregroundColor] != nil, attributes[.font] != nil else { return }
+            attributed += range.length
+        }
+        #expect(attributed == long.storage.length,
+                "no character may be left in unattributed 12-point Helvetica")
 
         // Stamping attributes is not an edit: it must not dirty the document.
         #expect(!first.isDirty)

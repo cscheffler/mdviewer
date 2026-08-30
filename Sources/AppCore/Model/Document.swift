@@ -127,6 +127,12 @@ public final class Document {
     /// One `replaceCharacters` inside one undo group, so a reload costs a
     /// single undo step rather than thousands.
     public func replaceText(_ new: String, markingDirty: Bool = false) {
+        // Before the edit, not after: the highlighter splices its line model
+        // from the edits it is told about, and a wholesale replacement leaves
+        // nothing of it to splice. Dropped first, the edit that follows is
+        // repainted from scratch — including for a tab with no editor bound,
+        // which never hears about it at all (§5.2).
+        highlighter.invalidate()
         storage.beginEditing()
         storage.replaceCharacters(
             in: NSRange(location: 0, length: storage.length),

@@ -62,7 +62,7 @@ public enum ColumnAlignment: String, Sendable, Equatable {
     case none, left, center, right
 }
 
-public enum CalloutKind: String, Sendable, Equatable, CaseIterable {
+public enum CalloutKind: String, Sendable, Hashable, CaseIterable {
     case note, tip, important, warning, caution
 }
 

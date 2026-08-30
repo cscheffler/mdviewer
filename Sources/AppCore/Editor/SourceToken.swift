@@ -5,7 +5,11 @@ import Foundation
 /// Deliberately not a markdown AST: the highlighter runs synchronously on every
 /// keystroke, and waiting for the debounced parse would make typing feel laggy
 /// (§5.2). These are the distinctions the eye needs, nothing more.
-public enum TokenKind: Equatable, Sendable {
+///
+/// `Hashable` so the theme can memoise one attribute dictionary per kind:
+/// building fonts and colours afresh for every token on every line is a
+/// measurable share of the keystroke budget (§12).
+public enum TokenKind: Hashable, Sendable {
     case headingMarker, heading
     case emphasisMarker
     case strong, emphasis, strongEmphasis
@@ -14,7 +18,9 @@ public enum TokenKind: Equatable, Sendable {
     case fenceMarker, fenceInfo, codeBody
     case linkMarker, linkLabel, linkURL
     case wikiMarker, wikiLink
-    case listMarker, taskBox
+    case listMarker
+    /// The checkbox state is coloured, not just the box (§5.1).
+    case taskBox(checked: Bool)
     case quoteMarker
     case callout(CalloutKind)
     case tableStructure
@@ -25,7 +31,7 @@ public enum TokenKind: Equatable, Sendable {
 }
 
 /// A span within one line, in UTF-16 units — the unit `NSTextStorage` indexes.
-public struct SourceToken: Equatable, Sendable {
+public struct SourceToken: Hashable, Sendable {
     public let kind: TokenKind
     public let range: NSRange
 

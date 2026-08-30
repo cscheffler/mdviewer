@@ -703,11 +703,19 @@ carrying no `.foregroundColor` is drawn in black, which against
 `textBackgroundColor` on a dark appearance measured 1.26:1 against WCAG's 4.5:1
 (§11). One editor serves every tab (§2.4), so a colour set once on the *view*
 reaches only whichever document happened to be bound at the time: the base font
-and `NSColor.textColor` are stamped onto the storage on every bind instead.
-They are semantic colours, so they re-resolve when the appearance changes with
-no redraw hook in the path, and being attribute-only edits they neither bump
-`revision` nor dirty the document. §5.1's tokenizer layers its per-construct
-attributes over these, so it never has to name a colour for "no token here".
+and `NSColor.textColor` are stamped onto the storage on every bind that
+repaints instead. They are semantic colours, so they re-resolve when the
+appearance changes with no redraw hook in the path, and being attribute-only
+edits they neither bump `revision` nor dirty the document. §5.1's tokenizer
+layers its per-construct attributes over these, so it never has to name a
+colour for "no token here".
+
+The floor is what covers the lines the highlighter has not settled yet (§5.2):
+a character with no `.font` at all falls back to 12-point Helvetica, which is
+both the wrong colour and the wrong line height. A bind that *reuses* the
+per-document cache skips it, because stamping attributes over the whole storage
+flattens it to one run and would wipe exactly the colouring the cache exists to
+keep.
 
 **Find is enabled** (`usesFindBar = true`) — but that only puts the bar in the
 scroll view. SwiftUI contributes no Find menu, so the app supplies its own
@@ -744,6 +752,22 @@ italic, underline and strikethrough.
 | Front matter block | dimmed as metadata |
 | Hard line break (trailing spaces) | visible marker |
 
+**Every block-level decision is `LineScanner`'s.** Fence open and close, front
+matter, HTML blocks, thematic breaks and setext underlines are decided by the
+same state machine the preprocessor runs (§3.1), not by a second set of
+predicates in the tokenizer: two implementations of "is this a fence?" disagree
+sooner or later, and when they do the two panes disagree in front of the user.
+A setext underline is the one construct a line-local pass cannot see on its own
+— `---` under a paragraph is a heading, `---` anywhere else is a rule — so the
+scanner's open-paragraph flag is threaded in with the block state, and the
+highlighter repaints the title line above once the underline turns up.
+
+**The dimmed colour is content.** It carries heading hashes, emphasis markers,
+fence markers, table pipes, delimiter rows and link URLs, so it clears §11's
+3:1 against `textBackgroundColor` like every other colour here — measured
+composited over the background, since a partly transparent colour scores
+absurdly well against it otherwise.
+
 ### 5.2 Performance and invalidation
 
 Highlighting is **not** driven by the AST — waiting on the debounced parse
@@ -762,16 +786,53 @@ The rule is therefore: **re-scan forward from the edited line until the
 recomputed entry state matches the cached one, then stop.** In the common case
 that terminates within a line or two.
 
+Three things bound that rule, and each of them is a bug without the others:
+
+- **The whole edited range is invalidated, not its first line.** A paste
+  rewrites every line it covers, and the cached state of a rewritten line is
+  meaningless — left in place, the scan converges inside its own edit and the
+  rest of the pasted text is never painted at all.
+- **The convergence test is "past the edit *and* against a known state".**
+  Lines spliced in by an edit carry no state rather than a default one, which a
+  converged line is otherwise indistinguishable from.
+- **Convergence does not retire unpainted lines.** Matching states prove the
+  lines below are *consistent*, not that anything ever drew them, so a pass that
+  began with an unfinished tail goes on painting it. There is no scroll hook to
+  rescue those lines later.
+
+**The line model is spliced, not rebuilt.** Line starts are recomputed only
+between the line above the edit and its end, and the tail is shifted by the
+change in length: rebuilding the table over the whole buffer puts an O(n)
+prefix in front of an O(1) scan, which measured 35 ms per keystroke on 40,000
+lines. Lines break on LF, CRLF and a lone CR — the three `LineScanner` and
+cmark honour — because a CR left inside a line body stops a fence from ever
+closing and paints the rest of the file as code.
+
+**Front-matter extent is invalidation.** The block's bounds are not part of any
+line's state, so a change to where it opens or closes repaints from line 0;
+front matter is bounded (§13), so that is cheap.
+
 The worst case — a fence toggled at line 1 of a 10,000-line file — re-scans
 everything, so it is kept off the keystroke path: the visible range is scanned
-synchronously, and the remainder in chunks across subsequent run-loop turns.
-A fence toggle therefore repaints what the user can see immediately and settles
-the rest without blocking typing.
+synchronously, and the remainder in chunks across subsequent run-loop turns,
+each chunk bounded by elapsed time rather than a line count. A fence toggle
+therefore repaints what the user can see immediately and settles the rest
+without blocking typing.
+
+**The cache belongs to the document (§2.4), and a tab switch reuses it.**
+Discarding it on every bind makes the cache worthless: a 5 MB document then
+repaints on every switch, which froze the main thread for about four seconds
+inside `NSMutableRLEArray`. Painting merges each line's overlapping tokens into
+one dictionary per run and sets each run once, for the same reason — layering
+them with `addAttributes` splits the storage's run array once per token.
 
 Full scan on load only.
 
 Target: under 16 ms per keystroke for the synchronous visible-range pass on a
-10,000-line document.
+10,000-line document. Lines beyond a few thousand UTF-16 units get block-level
+treatment only: the inline pass's close-delimiter searches are linear in the
+line, and one pathological line would otherwise be re-tokenized on every
+keystroke.
 
 ---
 
@@ -1551,6 +1612,7 @@ print stylesheet.
 |---|---|
 | Keystroke → source highlight, visible range, 10k lines | < 16 ms |
 | Fence toggle → visible range correct, 10k lines | < 16 ms; remainder settles incrementally (§5.2) |
+| Tab switch → source pane | no repaint at all: the line-state cache lives on the document (§2.4) |
 | Keystroke → preview updated, 10k lines with maths | < 250 ms (120 ms debounce + keyed morph of changed blocks) |
 | Open a 1 MB document | < 1 s to first paint |
 | Scroll sync lag | < 2 frames at 60 Hz, bounded not guaranteed — one JS bridge crossing is in the path (§7.2) |
@@ -1660,6 +1722,17 @@ and as an explicit fixture for `---` in every structural position.
 fixture must recolour every following line; the same for opening and closing a
 front-matter fence and an HTML block. Assert the entry-state cache terminates
 the rescan early in the common case.
+
+**Highlighting, differentially.** The property that makes §5.2's convergence
+rule safe to trust: for a seeded corpus of generated documents and edit
+sequences — insertions, deletions, replacements, multi-line pastes, edits at
+the very start and the very end, fence and front-matter edits, line splits and
+joins, and every terminator style including mixed — applying the edits one at a
+time must leave attributes *identical* to a full rebuild of the final text.
+Asserted both with everything visible and with a two-line viewport once the
+off-screen pass has settled, since the two paint by different routes. A
+screenshot cannot see any of this, and four distinct classes of divergence hid
+behind "it looks right".
 
 **Sync mathematics.** Interpolation as pure functions over synthetic anchor
 maps, including empty and single-anchor edge cases. Anchor-map invalidation is

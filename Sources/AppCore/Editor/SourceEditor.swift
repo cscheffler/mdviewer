@@ -88,15 +88,19 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
     /// attributes on top of these, so it never has to name a colour for "no
     /// token here". The colours are semantic, so they re-resolve when the
     /// appearance changes with no redraw hook of ours in the path.
-    static var baseAttributes: [NSAttributedString.Key: Any] {
+    static let baseAttributes: [NSAttributedString.Key: Any] =
         [.font: baseFont, .foregroundColor: NSColor.textColor]
-    }
 
-    /// Applied per bind, not once at init: one editor serves every tab (§2.4),
-    /// so attributes set on the view reach only whichever document happened to
-    /// be bound at the time. Attribute-only edits post `.editedAttributes`, not
-    /// `.editedCharacters`, so this neither bumps `revision` nor dirties the
-    /// document.
+    /// The floor every character carries, applied per bind rather than once at
+    /// init: one editor serves every tab (§2.4), so attributes set on the view
+    /// reach only whichever document happened to be bound at the time.
+    /// Attribute-only edits post `.editedAttributes`, not `.editedCharacters`,
+    /// so this neither bumps `revision` nor dirties the document.
+    ///
+    /// It is what guarantees §5's claim that no character is ever left
+    /// unattributed — including the lines the highlighter has not settled yet,
+    /// which would otherwise draw in 12-point Helvetica black, invisible on a
+    /// dark appearance.
     static func applyBaseAttributes(to storage: NSTextStorage) {
         storage.setAttributes(baseAttributes,
                               range: NSRange(location: 0, length: storage.length))
@@ -131,7 +135,8 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
         guard edited.contains(.editedCharacters), let document = boundDocument,
               document.storage === storage
         else { return }
-        document.highlighter.edited(storage, range: range, visible: visibleCharacterRange)
+        document.highlighter.edited(storage, range: range, changeInLength: delta,
+                                    visible: visibleCharacterRange)
     }
 
     init(document: Document) {
@@ -192,10 +197,16 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
     /// into a shorter one throws NSRangeException on the next keystroke.
     func bind(to document: Document, selection: NSRange) {
         document.attach(layoutManager)
-        // M3 replaces the flat base pass with the tokenizer (§5.1); base
-        // attributes remain the floor it layers over.
         boundDocument = document
         document.storage.delegate = self
+        // The tokenizer layers over these (§5.1). Stamped on only when the
+        // highlighter is about to repaint: `setAttributes` over the whole
+        // storage flattens it to a single run, which on a rebind that reuses
+        // the per-document cache would wipe the colouring instead of keeping
+        // it (§2.4).
+        if document.highlighter.needsFullPass(for: document.storage) {
+            Editor.applyBaseAttributes(to: document.storage)
+        }
         document.highlighter.rebuild(document.storage, visible: visibleCharacterRange)
         let length = document.storage.length
         let location = min(max(selection.location, 0), length)
