@@ -18,11 +18,20 @@ public final class Persistence {
     private weak var settings: SettingsStore?
     private var watchers: [TabModel.ID: FileWatcher] = [:]
 
-    public init(store: AppStore, probe: FileProbe = .disk) {
+    /// The two debounces are injectable because the paths they guard —
+    /// §9.3's draft journal and the session save — are only reachable *through*
+    /// them, and a test that has to wait out 2 s per assertion ends up testing
+    /// `writeNow` instead (§13).
+    public init(
+        store: AppStore,
+        probe: FileProbe = .disk,
+        draftDelay: Duration = DraftJournal.defaultDelay,
+        sessionDelay: Duration = SessionStore.defaultDelay
+    ) {
         self.store = store
         self.records = DocumentRecords(store: store, probe: probe)
-        self.session = SessionStore(store: store)
-        self.drafts = DraftJournal(store: store)
+        self.session = SessionStore(store: store, delay: sessionDelay)
+        self.drafts = DraftJournal(store: store, delay: draftDelay)
         store.prepareDirectories()
     }
 
@@ -34,7 +43,7 @@ public final class Persistence {
         self.workspace = workspace
         self.settings = settings
         workspace.persistence = self
-        settings.records = records
+        settings.persistence = self
         applyVaultRoot()
     }
 
@@ -61,13 +70,20 @@ public final class Persistence {
     // MARK: - Tab lifecycle
 
     /// A tab has appeared. Attach its record, its overrides, its watch and its
-    /// wiki resolution.
+    /// wiki resolution. Called from `Workspace.insert`, the one funnel every
+    /// route into the tab array goes through: wiring it per call site instead
+    /// left ⌘N without a resolver, so a new note rendered every `[[link]]`
+    /// broken for the whole session.
     public func didOpen(_ tab: TabModel) {
         attachRecord(to: tab)
-        tab.wikiResolver = vault.resolver(
-            relativeTo: tab.document.url?.deletingLastPathComponent())
+        attachResolver(to: tab)
         rearmWatch(tab)
         scheduleSessionSave()
+    }
+
+    private func attachResolver(to tab: TabModel) {
+        tab.wikiResolver = vault.resolver(
+            relativeTo: tab.document.url?.deletingLastPathComponent())
     }
 
     /// §9.2: on open the matched record's path, fingerprint and timestamp are
@@ -75,10 +91,27 @@ public final class Persistence {
     /// attached, provided each change is seen once.
     private func attachRecord(to tab: TabModel) {
         guard let url = tab.document.url else { return }     // §9.6: untitled has none
-        guard let record = records.adopt(url: url, text: tab.document.text) else { return }
+        // §9.2 fingerprints what is on disk. A tab restored from a draft opens
+        // dirty, and stamping that buffer into the record measured 0.667
+        // containment against the file once the draft was discarded — below the
+        // 0.80 threshold, so the record was orphaned and the file lost its
+        // per-file settings.
+        let onDisk = tab.document.isDirty
+            ? (try? TextFile.read(contentsOf: url))?.text
+            : tab.document.text
+        guard let text = onDisk else {
+            // §9.3 detached: nothing to fingerprint against, but an exact path
+            // match needs none, and it still carries the overrides.
+            if let record = records.record(forPath: url) {
+                tab.recordID = record.id
+                tab.settingOverrides = record.overrides
+            }
+            return
+        }
+        guard let record = records.adopt(url: url, text: text) else { return }
         tab.recordID = record.id
         // The record is the authority on reopening; in-memory overrides only
-        // exist for a tab that has not been saved yet.
+        // exist for a tab whose document has no record yet (§9.6).
         tab.settingOverrides = record.overrides
     }
 
@@ -86,22 +119,23 @@ public final class Persistence {
         guard let url = tab.document.url else { return }
         tab.isDetached = false
         tab.externalChange = nil
-        if let id = tab.recordID {
-            records.refresh(id, url: url, text: tab.document.text)
-            records.setOverrides(tab.settingOverrides, for: id)
-        } else {
-            // §9.6: first save is where the record is created, adopting the
-            // overrides the tab has been holding in memory.
-            tab.recordID = records.create(
-                url: url, text: tab.document.text, overrides: tab.settingOverrides
-            ).id
-        }
+        // §9.6: the first save is where an untitled document's record is
+        // created, adopting the overrides the tab held in memory; a Save As
+        // takes the tab's record with it. Both are one upsert by path, so the
+        // destination cannot end up with two records (§9.2).
+        tab.recordID = records.claim(
+            url: url, text: tab.document.text,
+            overrides: tab.settingOverrides, preferring: tab.recordID
+        ).id
         // The draft exists to survive a crash with unsaved work; a clean save
         // has none, and leaving it would offer to restore a stale copy of a
         // file that is already correct on disk.
         drafts.discard(tabID: tab.id)
-        watchers[tab.id]?.noteOwnWrite()
-        rearmWatch(tab)
+        // Save As re-points the document root, so §9.4's fallback directory
+        // moves with it; without this a note saved outside the vault kept
+        // resolving `[[links]]` against wherever it used to live.
+        attachResolver(to: tab)
+        noteOwnWrite(tab, at: url)
         scheduleSessionSave()
     }
 
@@ -127,9 +161,24 @@ public final class Persistence {
         scheduleSessionSave()
     }
 
+    /// §9.2's resolution step 3: "and a new record is created on first
+    /// override". The guard is on the document's *url*, not on `recordID` —
+    /// §9.6 holds an untitled document's overrides in memory until first save,
+    /// and generalising that rule to every document is what silently dropped a
+    /// reader's per-document font size on any file they did not also press ⌘S
+    /// on.
     public func overridesChanged(_ tab: TabModel) {
-        guard let id = tab.recordID else { return }
-        records.setOverrides(tab.settingOverrides, for: id)
+        guard let url = tab.document.url else { return }     // §9.6: memory only
+        // No override, no record: §9.2 leaves an opened file on the global
+        // defaults, and reverting the last override should not leave one behind.
+        guard tab.recordID != nil || !tab.settingOverrides.isEmpty else { return }
+        tab.recordID = records.claim(
+            url: url, text: tab.document.text,
+            overrides: tab.settingOverrides, preferring: tab.recordID,
+            // The buffer may hold unsaved work; §9.2 refreshes a fingerprint on
+            // open and on save, and this is neither.
+            refreshingFingerprint: false
+        ).id
     }
 
     // MARK: - §9.3 External changes
@@ -140,6 +189,21 @@ public final class Persistence {
         let id = tab.id
         watchers[id] = FileWatcher(url: url) { [weak self] event in
             Task { @MainActor in self?.fileChanged(tabID: id, event: event) }
+        }
+    }
+
+    /// §9.3: "the app's own writes are suppressed by recording the inode and
+    /// mtime it just wrote". The watcher that records the stamp has to be the
+    /// one that sees the event — `rearmWatch` replaced it, so `suppress()`
+    /// never consumed a stamp and instrumentation counted zero consumes on a
+    /// real ⌘S. Self-echo was avoided only by the old watcher being
+    /// deallocated before its settle fired, at the cost of two `O_EVTONLY`
+    /// opens per save. `noteOwnWrite` re-arms onto the new inode itself.
+    private func noteOwnWrite(_ tab: TabModel, at url: URL) {
+        if let watcher = watchers[tab.id], watcher.url.canonicalKey == url.canonicalKey {
+            watcher.noteOwnWrite()
+        } else {
+            rearmWatch(tab)     // Save As: a different file to watch
         }
     }
 
@@ -207,7 +271,10 @@ public final class Persistence {
         )
     }
 
-    /// Everything that must reach disk before the process ends.
+    /// Everything that must reach disk before the process ends. Reached only
+    /// from `applicationWillTerminate` / `applicationShouldTerminate`, so this
+    /// is the *clean* quit: what carries §9.3's "a force-quit loses nothing" is
+    /// the draft debounce, which has already written on its own.
     public func flushOnQuit() {
         session.saveNow(currentSession())
         guard let workspace else { return }
@@ -219,7 +286,9 @@ public final class Persistence {
                 text: tab.document.text
             ))
         }
-        drafts.flushPending()
+        // Every dirty tab was just written with its current text, so the
+        // queued writes hold nothing but older snapshots of the same buffers.
+        drafts.cancelPending()
     }
 
     // MARK: - Restore
@@ -231,6 +300,10 @@ public final class Persistence {
         let state = session.load()
         var pending = drafts.all()
         var restoredAny = false
+        // A restored tab does not always keep the id the session gave it: it
+        // prefers the id of the draft it adopted, and a duplicated id is
+        // refused outright (§9.6, and `session.json` is not trusted input).
+        var tabForEntry: [UUID: TabModel.ID] = [:]
 
         for entry in state.tabs {
             // Match a draft by path where there is one, by tab id otherwise —
@@ -242,25 +315,43 @@ public final class Persistence {
                 }
                 return $0.tabID == entry.id
             }
-            let draft = index.map { pending.remove(at: $0) }
-            if let tab = workspace.restoreTab(entry: entry, draft: draft) {
-                didOpen(tab)
-                restoredAny = true
-            }
+            guard let tab = workspace.restoreTab(entry: entry, draft: index.map { pending[$0] })
+            else { continue }
+            // Consumed only now: a draft dropped from `pending` before a tab
+            // exists for it is a draft nothing will ever offer again.
+            if let index { rekey(pending.remove(at: index), to: tab) }
+            tabForEntry[entry.id] = tab.id
+            restoredAny = true
         }
 
         // A draft with no session entry still holds unsaved work: the crash may
         // have come before the session was written.
         for draft in pending {
-            if let tab = workspace.restoreTab(entry: nil, draft: draft) {
-                didOpen(tab)
-                restoredAny = true
-            }
+            guard let tab = workspace.restoreTab(entry: nil, draft: draft) else { continue }
+            rekey(draft, to: tab)
+            restoredAny = true
         }
 
-        if restoredAny, let active = state.activeTabID,
-           workspace.tabs.contains(where: { $0.id == active }) {
-            workspace.activeTabID = active
+        if restoredAny, let active = state.activeTabID {
+            let id = tabForEntry[active] ?? active
+            if workspace.tabs.contains(where: { $0.id == id }) { workspace.activeTabID = id }
         }
+        // The debounced save captures the session when it is *scheduled*, and
+        // every insert above scheduled one — the last of them before the active
+        // tab was chosen. Re-schedule now that the workspace is whole.
+        scheduleSessionSave()
+    }
+
+    /// `drafts/` is named by tab id, and restore does not always hand a tab the
+    /// id its draft was written under: a session id duplicated across two
+    /// entries forces a fresh one. The file left behind would then be deleted
+    /// by whichever tab *did* take that id — verified, closing a clean tab
+    /// destroyed a different tab's unsaved work.
+    private func rekey(_ draft: Draft, to tab: TabModel) {
+        guard draft.tabID != tab.id else { return }
+        var moved = draft
+        moved.tabID = tab.id
+        drafts.writeNow(moved)
+        drafts.discard(tabID: draft.tabID)
     }
 }

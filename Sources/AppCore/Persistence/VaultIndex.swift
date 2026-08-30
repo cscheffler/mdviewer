@@ -61,6 +61,12 @@ public final class VaultIndex: @unchecked Sendable {
                 found.append(url)
             }
         }
+        // Sorted, because the directory enumerator's order is not stable: with
+        // two files sharing a stem, `[[report]]` otherwise resolved to whichever
+        // one the walk happened to reach first, and could answer differently on
+        // the next launch. M6 only asks whether a target resolves, but M7's
+        // export and click-through consume the URL.
+        found.sort { $0.path < $1.path }
         var index: [String: [URL]] = [:]
         for url in found {
             index[url.deletingPathExtension().lastPathComponent.lowercased(), default: []].append(url)
@@ -76,8 +82,10 @@ public final class VaultIndex: @unchecked Sendable {
 
     // MARK: - §9.4 Resolution
 
-    /// Exact stem match, then case-insensitive, then a unique suffix path
-    /// match. `relativeTo` is §9.4's fallback for a document outside the vault.
+    /// §9.4's order: exact stem match, then case-insensitive, then a unique
+    /// suffix path match — the first two restricted to the files a
+    /// path-qualified target actually names. `relativeTo` is §9.4's fallback
+    /// for a document outside the vault.
     public func resolve(_ target: String, relativeTo directory: URL? = nil) -> URL? {
         let trimmed = target.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
@@ -89,24 +97,29 @@ public final class VaultIndex: @unchecked Sendable {
         let all = files
         lock.unlock()
 
+        // A path-qualified target names more than a stem, so the stem passes
+        // run over the files that path actually names: `[[current/report]]`
+        // must not be answered by `archive/report.md` merely because the two
+        // share a last component.
+        let qualified = trimmed.contains("/")
+        let pool = qualified ? candidates.filter { Self.path($0, endsWith: trimmed) } : candidates
+
         // 1. Exact stem match.
-        if let exact = candidates.first(where: {
+        if let exact = pool.first(where: {
             $0.deletingPathExtension().lastPathComponent == stem
         }) {
             return exact
         }
         // 2. Case-insensitive.
-        if let insensitive = candidates.first { return insensitive }
+        if let insensitive = pool.first { return insensitive }
         // 3. Unique suffix path match — `[[notes/report]]` against
-        //    `…/vault/work/notes/report.md`. Ambiguity resolves to nothing:
-        //    guessing between two files is worse than rendering it broken.
-        if trimmed.contains("/") {
-            let needle = "/" + trimmed.lowercased()
-            let suffixed = all.filter {
-                let path = $0.path.lowercased()
-                return path.hasSuffix(needle)
-                    || path.hasSuffix(needle + "." + $0.pathExtension.lowercased())
-            }
+        //    `…/vault/work/notes/report.md`. This is also the only pass a
+        //    dotted stem reaches: `[[notes/report.v2]]` indexes under the stem
+        //    `report.v2`, which `deletingPathExtension` never asks for.
+        //    Ambiguity resolves to nothing: guessing between two files is worse
+        //    than rendering it broken.
+        if qualified {
+            let suffixed = all.filter { Self.path($0, endsWith: trimmed) }
             if suffixed.count == 1 { return suffixed.first }
         }
         // 4. §9.4's fallback for a file outside the vault.
@@ -119,6 +132,15 @@ public final class VaultIndex: @unchecked Sendable {
             if FileManager.default.fileExists(atPath: literal.path) { return literal }
         }
         return nil
+    }
+
+    /// Whether `url` is what a path-qualified target names, with or without the
+    /// extension the target left off. Case-insensitive, like pass 2.
+    private static func path(_ url: URL, endsWith target: String) -> Bool {
+        let needle = "/" + target.lowercased()
+        let path = url.path.lowercased()
+        return path.hasSuffix(needle)
+            || path.hasSuffix(needle + "." + url.pathExtension.lowercased())
     }
 
     /// A `Sendable` snapshot the render pipeline can carry across actors: the

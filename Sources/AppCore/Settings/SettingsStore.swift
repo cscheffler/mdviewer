@@ -25,10 +25,12 @@ public final class SettingsStore {
 
     private let storage: GlobalsStorage
 
-    /// §9.1's records, once `Persistence` has attached them. A document's
-    /// overrides live on its record; the tab holds a live copy so an untitled
-    /// document — which has no record until first save (§9.6) — still works.
-    @ObservationIgnored public weak var records: DocumentRecords?
+    /// §9, once it has attached itself. A document's overrides live on its
+    /// §9.1 record, and reaching `DocumentRecords` directly from here is what
+    /// let this store decide a document had no record and drop the override on
+    /// the floor. Which record a path owns, and when one comes into existence,
+    /// is §9.2's business (`Persistence.overridesChanged`), not this type's.
+    @ObservationIgnored public weak var persistence: Persistence?
 
     /// Where the global defaults live. `settings.json` in the real app; a
     /// `UserDefaults` suite or nothing at all in a test.
@@ -187,10 +189,11 @@ public final class SettingsStore {
     }
 
     /// A document's overrides belong to its §9.1 record. Called after every
-    /// document-scope change, so closing the tab cannot lose one.
+    /// document-scope change; §9.2's step 3 creates the record if this is the
+    /// first override, so closing the tab cannot lose one.
     private func persistOverrides(for tab: TabModel?) {
-        guard let tab, let id = tab.recordID else { return }
-        records?.setOverrides(tab.settingOverrides, for: id)
+        guard let tab else { return }
+        persistence?.overridesChanged(tab)
     }
 
     // MARK: - Convenience for call sites that want a typed value

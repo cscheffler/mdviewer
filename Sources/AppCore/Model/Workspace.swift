@@ -49,8 +49,22 @@ extension WorkspaceAlert {
 @Observable
 public final class Workspace {
     public private(set) var tabs: [TabModel] = []
-    public var activeTabID: TabModel.ID?
     public private(set) var alert: WorkspaceAlert?
+
+    /// Which tab is in front. §9.3 persists the selection, and the strip, the
+    /// menu, ⌘1–9 and restore all assign this directly — so the session save
+    /// hangs off the property rather than off each caller, which is how
+    /// `selectTab` and `cycleTab` came to persist nothing at all.
+    public var activeTabID: TabModel.ID? {
+        get { selection }
+        set {
+            guard newValue != selection else { return }
+            selection = newValue
+            persistence?.scheduleSessionSave()
+        }
+    }
+
+    private var selection: TabModel.ID?
 
     /// The standard Recents list, populated without adopting `NSDocument`
     /// (§9.5). Mirrored here so the menu and the empty state observe it.
@@ -91,7 +105,6 @@ public final class Workspace {
             let tab = TabModel(document: try Document.open(url))
             insert(tab, at: index, activate: true)
             noteRecent(url)
-            persistence?.didOpen(tab)
             return tab
         } catch {
             alert = .message(error.localizedDescription)
@@ -153,15 +166,29 @@ public final class Workspace {
         if let url, let existing = existingTab(for: url) { return existing }
 
         let document: Document
+        var detached = false
         if let url {
-            // A file that has gone missing since the session was written is not
-            // an error worth an alert at launch; it simply does not come back.
-            guard let file = try? TextFile.read(contentsOf: url) else { return nil }
-            document = Document(file: file, url: url)
-            if let draft, draft.text != file.text {
-                // Unsaved work outlives the file it came from: restored dirty,
-                // which is what makes the tab's dot and ⌘W's prompt correct.
+            if let file = try? TextFile.read(contentsOf: url) {
+                document = Document(file: file, url: url)
+                if let draft, draft.text != file.text {
+                    // Unsaved work outlives the file it came from: restored dirty,
+                    // which is what makes the tab's dot and ⌘W's prompt correct.
+                    document.replaceText(draft.text, markingDirty: true)
+                }
+            } else if let draft {
+                // §9.3's detached state, and the one this draft was journalled
+                // for: the file is gone, the typing is not. Making the tab
+                // conditional on the file being readable cost the whole buffer
+                // — no tab, no banner, no alert — while `DocumentBanner` had
+                // been promising "Your text is safe" right up to the quit.
+                document = Document(url: url)
                 document.replaceText(draft.text, markingDirty: true)
+                detached = true
+            } else {
+                // A file that has gone missing since the session was written,
+                // with no unsaved work riding on it, is not an error worth an
+                // alert at launch; it simply does not come back.
+                return nil
             }
         } else {
             document = Document()
@@ -172,18 +199,33 @@ public final class Workspace {
             }
         }
 
-        let tab = TabModel(document: document, id: entry?.id ?? draft?.tabID ?? UUID())
+        // The draft's id in preference to the session's: `drafts/` is named by
+        // it (§9.3), and a tab that took the session id instead would never
+        // discard the draft it had just adopted. A duplicate is refused — two
+        // live tabs on one id means one tab's close deletes the other's draft
+        // and evicts its watch, and `session.json` is not trusted input.
+        let preferred = draft?.tabID ?? entry?.id ?? UUID()
+        let tab = TabModel(
+            document: document,
+            id: tabs.contains { $0.id == preferred } ? UUID() : preferred
+        )
+        tab.isDetached = detached
         tab.syncLine = entry?.syncLine ?? 1
         let location = min(max(entry?.selectedLocation ?? 0, 0), document.storage.length)
         tab.selectedRange = NSRange(location: location, length: 0)
         insert(tab, at: nil, activate: tabs.isEmpty)
-        if let url { noteRecent(url) }
+        if let url, !detached { noteRecent(url) }
         return tab
     }
 
     private func insert(_ tab: TabModel, at index: Int?, activate: Bool) {
         tabs.insert(tab, at: min(max(index ?? tabs.count, 0), tabs.count))
         if activate { activeTabID = tab.id }
+        // §9's per-tab wiring — record, overrides, watch, wiki resolver — hangs
+        // off the one funnel every creation route already goes through. Wired
+        // per call site instead, `newDocument` was missed, and a ⌘N note
+        // rendered every `[[link]]` broken for the rest of the session.
+        persistence?.didOpen(tab)
     }
 
     // MARK: - Closing
@@ -266,6 +308,10 @@ public final class Workspace {
         else { return }
         let tab = tabs.remove(at: source)
         tabs.insert(tab, at: destination > source ? destination - 1 : destination)
+        // §9.3: "order and selection persist across launches". Nothing else on
+        // this path touches `session.json` — a reorder survived only a clean
+        // quit, where `flushOnQuit` happens to write the current order.
+        persistence?.scheduleSessionSave()
     }
 
     /// The keyboard route to the same reordering.

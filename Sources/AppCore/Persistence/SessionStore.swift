@@ -39,15 +39,26 @@ public final class SessionStore: @unchecked Sendable {
     private let lock = NSLock()
     private var writeTask: Task<Void, Never>?
 
-    public init(store: AppStore) { self.store = store }
+    /// The session changes on every scroll, and §12's budget has no room for a
+    /// JSON write per frame.
+    public static let defaultDelay = Duration.seconds(1)
+
+    /// Injectable so a test can assert that something *scheduled* a save
+    /// without waiting a second per assertion (§13).
+    let delay: Duration
+
+    public init(store: AppStore, delay: Duration = SessionStore.defaultDelay) {
+        self.store = store
+        self.delay = delay
+    }
 
     public func load() -> SessionState {
         store.read(SessionState.self, from: store.sessionFile) ?? SessionState()
     }
 
-    /// Debounced: the session changes on every scroll, and §12's budget has no
-    /// room for a JSON write per frame.
-    public func save(_ state: SessionState, after delay: Duration = .seconds(1)) {
+    /// Debounced, so a burst of scrolling costs one write.
+    public func save(_ state: SessionState, after delay: Duration? = nil) {
+        let delay = delay ?? self.delay
         lock.lock()
         writeTask?.cancel()
         writeTask = Task { [weak self] in

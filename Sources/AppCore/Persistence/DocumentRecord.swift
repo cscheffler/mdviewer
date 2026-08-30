@@ -1,6 +1,8 @@
 import Foundation
 
-/// §9.1's per-file record. One exists only for a document saved at least once.
+/// §9.1's per-file record. One exists once a document has been saved or has
+/// overridden a setting (§9.2's resolution step 3) — never for a file merely
+/// opened and read.
 public struct DocumentRecord: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var path: String

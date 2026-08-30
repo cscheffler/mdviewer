@@ -376,7 +376,15 @@ private struct NumberControl: View {
                 .onSubmit { commit() }
         }
         .onChange(of: number, initial: true) { _, n in
-            if !editing { text = SettingsCSS.format(n) }
+            // Resync unless this field is *itself* what moved the value —
+            // otherwise typing gets overwritten mid-keystroke. Suppressing the
+            // resync on focus alone was not enough: the field takes focus when
+            // the window opens, so dragging the slider beside it left the text
+            // showing the old number, and `commit()` on losing focus wrote that
+            // stale number back over the drag. Since M6 persists a document's
+            // overrides, that reverted a setting on disk, not just on screen.
+            guard !editing || constrained(Double(text) ?? .nan) != n else { return }
+            text = SettingsCSS.format(n)
         }
     }
 

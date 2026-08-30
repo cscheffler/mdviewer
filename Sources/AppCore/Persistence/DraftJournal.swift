@@ -30,13 +30,22 @@ public final class DraftJournal: @unchecked Sendable {
     private let store: AppStore
     private let lock = NSLock()
     private var pending: [UUID: Task<Void, Never>] = [:]
+    /// Bumped by every write and every discard, so a debounced write that has
+    /// already woken up can tell it has been superseded.
+    private var generation: [UUID: Int] = [:]
 
     /// §9.3. Long enough that ordinary typing writes nothing, short enough that
     /// a crash costs at most this much work.
-    public static let delay = Duration.seconds(2)
+    public static let defaultDelay = Duration.seconds(2)
 
-    public init(store: AppStore) {
+    /// This journal's debounce. Injectable because §9.3's "a force-quit loses
+    /// nothing" is carried by this timer and nothing else, and a test that
+    /// waits 2 s per assertion ends up testing `writeNow` instead (§13).
+    let delay: Duration
+
+    public init(store: AppStore, delay: Duration = DraftJournal.defaultDelay) {
         self.store = store
+        self.delay = delay
         store.prepareDirectories()
     }
 
@@ -49,20 +58,34 @@ public final class DraftJournal: @unchecked Sendable {
 
     /// Debounced per tab. A later keystroke replaces the pending write rather
     /// than queueing a second one.
-    public func schedule(_ draft: Draft, after delay: Duration = DraftJournal.delay) {
+    public func schedule(_ draft: Draft, after delay: Duration? = nil) {
+        let delay = delay ?? self.delay
         lock.lock()
         pending[draft.tabID]?.cancel()
+        let token = bumpLocked(draft.tabID)
         pending[draft.tabID] = Task { [weak self] in
             if delay > .zero {
                 try? await Task.sleep(for: delay)
                 if Task.isCancelled { return }
             }
-            self?.writeNow(draft)
+            self?.write(draft, ifCurrent: token)
         }
         lock.unlock()
     }
 
+    /// Cancellation and the write have to be one critical section. Checking
+    /// `Task.isCancelled` and then writing outside the lock left a draft behind
+    /// a clean save whenever `discard` landed in between — 93 to 162 of 200
+    /// trials at matched timing.
+    private func write(_ draft: Draft, ifCurrent token: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard generation[draft.tabID] == token else { return }
+        try? store.write(draft, to: file(for: draft.tabID))
+    }
+
     public func writeNow(_ draft: Draft) {
+        lock.lock(); defer { lock.unlock() }
+        _ = bumpLocked(draft.tabID)
         try? store.write(draft, to: file(for: draft.tabID))
     }
 
@@ -70,21 +93,30 @@ public final class DraftJournal: @unchecked Sendable {
     /// otherwise the next launch offers to restore an older copy of a file that
     /// is already correct on disk.
     public func discard(tabID: UUID) {
-        lock.lock()
-        pending[tabID]?.cancel()
-        pending.removeValue(forKey: tabID)
-        lock.unlock()
+        lock.lock(); defer { lock.unlock() }
+        pending.removeValue(forKey: tabID)?.cancel()
+        _ = bumpLocked(tabID)
         store.removeItem(at: file(for: tabID))
     }
 
-    /// Flushes every pending write immediately. Called on the way out of a
-    /// clean quit, where waiting out the debounce would lose the last edit.
-    public func flushPending() {
+    /// Drops the debounced writes without performing them. Called at the end of
+    /// `Persistence.flushOnQuit`, which has just written every dirty tab's
+    /// *current* text: what is still queued is an older snapshot of the same
+    /// buffer, so writing it would undo the flush rather than complete it.
+    public func cancelPending() {
         lock.lock()
         let tasks = pending.values
+        for tabID in pending.keys { _ = bumpLocked(tabID) }
         pending.removeAll()
         lock.unlock()
         for task in tasks { task.cancel() }
+    }
+
+    /// Called with the lock held.
+    private func bumpLocked(_ tabID: UUID) -> Int {
+        let next = (generation[tabID] ?? 0) + 1
+        generation[tabID] = next
+        return next
     }
 
     public func all() -> [Draft] {

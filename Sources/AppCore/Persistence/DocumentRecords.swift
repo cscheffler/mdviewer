@@ -1,7 +1,7 @@
 import Foundation
 
 /// §9.1's store, and §9.2's resolution.
-public final class DocumentRecords: @unchecked Sendable {
+public final class DocumentRecords {
     public private(set) var records: [DocumentRecord] = []
     private let store: AppStore
     private let probe: FileProbe
@@ -105,6 +105,7 @@ public final class DocumentRecords: @unchecked Sendable {
 
     public func upsert(_ record: DocumentRecord) {
         lock.lock()
+        displaceLocked(claimants: record.url, except: record.id)
         if let index = records.firstIndex(where: { $0.id == record.id }) {
             records[index] = record
         } else {
@@ -115,54 +116,75 @@ public final class DocumentRecords: @unchecked Sendable {
         persist()
     }
 
+    /// §9.2's step 3 — "and a new record is created on first override" — and
+    /// §9.6's first save are the same operation: the record that owns this
+    /// path, made if the path has none.
+    ///
+    /// **One record per canonical path is an invariant of this type**, not of
+    /// its callers. Creation used to mint a UUID unconditionally, so a Save As
+    /// over a file that already had a record left two records claiming one
+    /// path; `record(forPath:)` answers with the first, and the reopened file
+    /// then came back with the settings of the document it had replaced.
+    ///
+    /// `preferring` is the record the tab already holds. It follows the tab to
+    /// the new path (§9.6), displacing whatever claimed that path before — the
+    /// document there has just been overwritten.
+    ///
+    /// `refreshingFingerprint` is false where `text` is not what is on disk.
+    /// §9.2 refreshes a fingerprint on open and on save; a setting changed over
+    /// an unsaved buffer is neither. A record being created has no fingerprint
+    /// to keep, so it takes one from `text` regardless.
+    @discardableResult
+    public func claim(
+        url: URL,
+        text: String,
+        overrides: [String: SettingValue],
+        preferring id: UUID? = nil,
+        refreshingFingerprint: Bool = true
+    ) -> DocumentRecord {
+        lock.lock()
+        let key = url.canonicalKey
+        var record = id.flatMap({ wanted in records.first { $0.id == wanted } })
+            ?? records.first { $0.url.canonicalKey == key }
+            ?? DocumentRecord(
+                path: url.path,
+                fingerprint: Fingerprint.compute(text),
+                lineCount: Self.lineCount(text),
+                lastOpened: Date()
+            )
+        displaceLocked(claimants: url, except: record.id)
+        record.path = url.path
+        record.lastOpened = Date()
+        record.overrides = overrides
+        if refreshingFingerprint {
+            record.fingerprint = Fingerprint.compute(text)
+            record.lineCount = Self.lineCount(text)
+        }
+        if let index = records.firstIndex(where: { $0.id == record.id }) {
+            records[index] = record
+        } else {
+            records.append(record)
+        }
+        prune()
+        lock.unlock()
+        persist()
+        return record
+    }
+
     /// §9.2: on open and on save the matched record's path, fingerprint and
     /// timestamp are refreshed — which is what keeps a file that is renamed
     /// *and* edited attached, as long as each change is seen once.
     @discardableResult
     public func refresh(_ id: UUID, url: URL, text: String) -> DocumentRecord? {
-        lock.lock()
-        guard let index = records.firstIndex(where: { $0.id == id }) else {
-            lock.unlock()
-            return nil
-        }
-        records[index].path = url.path
-        records[index].fingerprint = Fingerprint.compute(text)
-        records[index].lineCount = Self.lineCount(text)
-        records[index].lastOpened = Date()
-        let updated = records[index]
-        lock.unlock()
-        persist()
-        return updated
+        guard let existing = record(id: id) else { return nil }
+        return claim(url: url, text: text, overrides: existing.overrides, preferring: id)
     }
 
-    /// Creates the record §9.6 says does not exist until a document is saved.
-    @discardableResult
-    public func create(url: URL, text: String, overrides: [String: SettingValue]) -> DocumentRecord {
-        let record = DocumentRecord(
-            path: url.path,
-            fingerprint: Fingerprint.compute(text),
-            lineCount: Self.lineCount(text),
-            lastOpened: Date(),
-            overrides: overrides
-        )
-        upsert(record)
-        return record
-    }
-
-    public func setOverrides(_ overrides: [String: SettingValue], for id: UUID) {
-        lock.lock()
-        guard let index = records.firstIndex(where: { $0.id == id }) else { lock.unlock(); return }
-        guard records[index].overrides != overrides else { lock.unlock(); return }
-        records[index].overrides = overrides
-        lock.unlock()
-        persist()
-    }
-
-    public func remove(id: UUID) {
-        lock.lock()
-        records.removeAll { $0.id == id }
-        lock.unlock()
-        persist()
+    /// The path invariant, applied at every mutation entry. Called with the
+    /// lock held.
+    private func displaceLocked(claimants url: URL, except id: UUID) {
+        let key = url.canonicalKey
+        records.removeAll { $0.url.canonicalKey == key && $0.id != id }
     }
 
     // MARK: - Housekeeping

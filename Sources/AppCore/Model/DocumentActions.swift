@@ -75,6 +75,10 @@ public enum DocumentActions {
         panel.allowedContentTypes = markdownTypes
         panel.nameFieldStringValue = tab.document.url?.lastPathComponent
             ?? "\(tab.document.untitledName).md"
+        // §9.3: the sheet is "defaulted to the old location". A detached
+        // document still holds the url its file used to be at, so the reader
+        // lands where the file was rather than wherever the panel was last.
+        panel.directoryURL = tab.document.url?.deletingLastPathComponent()
         panel.canCreateDirectories = true
         guard await present(panel) == .OK, let url = panel.url else { return false }
         return workspace.save(tab, to: url)

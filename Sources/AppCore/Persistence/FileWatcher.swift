@@ -41,7 +41,11 @@ public final class FileWatcher: @unchecked Sendable {
     /// deletion.
     public static let settle = Duration.milliseconds(120)
 
-    private let url: URL
+    /// Which file this watch is on. `Persistence` compares it against the
+    /// document's url on save: only a Save As needs a *different* watcher, and
+    /// replacing the watcher on an ordinary save threw away the own-write stamp
+    /// that had just been recorded on it.
+    public let url: URL
     private let handler: @Sendable (Event) -> Void
     private let queue = DispatchQueue(label: "mdviewer.filewatch")
     private let lock = NSLock()
@@ -149,17 +153,23 @@ public final class FileWatcher: @unchecked Sendable {
         }
     }
 
-    /// True when this event is the echo of our own save. Consumes the record,
-    /// so a genuine external change straight afterwards is still reported.
+    /// True while the file is exactly what this app last wrote.
+    ///
+    /// Not single-shot: one atomic save produces more than one event — the
+    /// descriptor re-armed onto the replacement sees it, and the delete on the
+    /// unlinked inode is answered a settle later — and dropping the stamp on
+    /// the first of them let the second through as somebody else's edit.
+    /// Measured: 1 spurious `.modified` per save. The stamp is dropped the
+    /// moment the file stops matching it, which is the first genuine change
+    /// from anywhere else.
     private func suppress() -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let expected = ownWrite else { return false }
-        guard let current = FileStamp(url) else { return false }
-        if current == expected {
+        guard let current = FileStamp(url), current == expected else {
             ownWrite = nil
-            return true
+            return false
         }
-        return false
+        return true
     }
 }
 

@@ -37,8 +37,11 @@ public final class TabModel: Identifiable {
         }
     }
 
-    /// The §9.1 record backing this tab, once it has one. An untitled document
-    /// has none until first save (§9.6), and holds its overrides in memory.
+    /// The §9.1 record backing this tab, once it has one — a cache of the id
+    /// `DocumentRecords` answered with, not the authority on which record owns
+    /// the path. A document has none until it is saved or overrides a setting
+    /// (§9.2's resolution step 3), and an untitled one holds its overrides in
+    /// memory whatever it overrides (§9.6).
     public var recordID: UUID?
 
     /// §9.3: the buffer is intact but has no backing file. The tab keeps its
