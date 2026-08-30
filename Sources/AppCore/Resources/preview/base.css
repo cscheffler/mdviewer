@@ -1,7 +1,11 @@
-/* Baseline preview styling. M5 replaces these constants with the settings
-   custom properties of §8.3; the structure is already in that shape. */
+/* Preview styling, driven by the §8.3 settings custom properties.
+   Every settable property reads `var(--x, <fallback>)`, and the fallback is
+   the value this file used before M5. That matters for colours in particular:
+   SettingsCSS deliberately emits *nothing* for an unset colour, so the
+   fallback is what keeps the page following light and dark appearance rather
+   than being frozen to whatever one mode's hex happened to be. */
 :root {
-  color-scheme: light dark;
+  color-scheme: var(--theme, light dark);
   --body-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
   --mono-font: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
   --base-size: 16px;
@@ -15,46 +19,96 @@
 
 body {
   margin: 0;
-  padding: 2rem 2.25rem 6rem;
+  padding: var(--page-padding, 2rem);
+  padding-bottom: calc(var(--page-padding, 2rem) * 3);
   font: var(--base-size)/var(--line-height) var(--body-font);
+  letter-spacing: var(--letter-spacing, normal);
+  text-align: var(--text-align, left);
+  hyphens: var(--hyphens, manual);
+  -webkit-hyphens: var(--hyphens, manual);
   -webkit-font-smoothing: antialiased;
+  counter-reset: h2 mathblock;
   /* `pre`, `table` and `.math-display` scroll themselves; prose has to break
      instead. One 150-character URL was enough to scroll the *whole* document
      sideways and take every other block off screen with it. */
   overflow-wrap: break-word;
 }
+body { background: var(--page-background, transparent); color: var(--page-foreground, inherit); }
 
 #content { max-width: var(--measure); }
 
-h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.8em 0 0.6em; font-weight: 600; }
-h1 { font-size: 2em; margin-top: 0; }
-h2 { font-size: 1.5em; }
-h3 { font-size: 1.25em; }
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--heading-font, var(--body-font));
+  line-height: var(--heading-line-height, 1.25);
+  margin: var(--heading-space-above, 1.8em) 0 var(--heading-space-below, 0.6em);
+  font-weight: var(--heading-weight, 600);
+  color: var(--heading-colour, inherit);
+}
+/* A modular scale: h4 is the body size and each step up multiplies by the
+   ratio, so one setting moves all six together. */
+h1 { font-size: calc(1em * var(--heading-scale, 1.25) * var(--heading-scale, 1.25) * var(--heading-scale, 1.25)); margin-top: 0; }
+h2 { font-size: calc(1em * var(--heading-scale, 1.25) * var(--heading-scale, 1.25)); }
+h3 { font-size: calc(1em * var(--heading-scale, 1.25)); }
 h4, h5, h6 { font-size: 1em; }
+h2 { counter-increment: h2; }
+h2::before { content: var(--heading-numbering, ""); }
 
-p { margin: 0 0 1em; }
-a { color: color-mix(in srgb, currentColor 35%, #3a6fd8); }
+p { margin: 0 0 var(--paragraph-spacing, 1em); text-indent: var(--paragraph-indent, 0); }
 
-ul, ol { margin: 0 0 1em; padding-left: 1.6em; }
-li { margin: 0.25em 0; }
-li.task { list-style: none; margin-left: -1.35em; }
-li.task input { margin-right: 0.45em; vertical-align: baseline; }
-li.task > p { margin-bottom: 0.35em; }
-ul.tight li, ol.tight li { margin: 0.1em 0; }
+a {
+  color: var(--link-colour, color-mix(in srgb, currentColor 35%, #3a6fd8));
+  text-decoration: var(--link-underline, none);
+}
+a:hover { color: var(--link-hover, inherit); text-decoration: var(--link-underline-hover, underline); }
+a[href^="http"]::after { content: var(--link-external, ""); font-size: 0.85em; }
+
+ul, ol { margin: 0 0 1em; padding-left: var(--list-indent, 1.6em); }
+li { margin: var(--list-item-spacing, 0.25em) 0; }
+li::marker { color: var(--list-marker-colour, inherit); }
+li.task { list-style: none; margin-left: calc(-1 * var(--list-indent, 1.6em) * 0.84); }
+li.task input { margin-right: var(--list-marker-gap, 0.45em); vertical-align: baseline; }
+/* "system" leaves the platform control alone. "square" arrives as four
+   properties rather than one, because the alternative — a block of rules
+   applied conditionally — is not something CSS can express here. Each fallback
+   is the value that leaves the native control untouched. */
+li.task input[type="checkbox"] {
+  appearance: var(--task-checkbox, auto);
+  -webkit-appearance: var(--task-checkbox, auto);
+  width: var(--task-checkbox-size, auto);
+  height: var(--task-checkbox-size, auto);
+  border: var(--task-checkbox-border, none);
+  border-radius: 3px;
+  position: relative;
+}
+li.task input[type="checkbox"]:checked::after {
+  content: var(--task-checkbox-tick, none);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 0.8em;
+  line-height: 1;
+}
+ul.tight li, ol.tight li { margin: var(--list-nested-spacing, 0.1em) 0; }
 
 code {
-  font: 0.88em/1.5 var(--mono-font);
-  background: var(--sunken);
-  padding: 0.12em 0.32em;
-  border-radius: 4px;
+  font: var(--code-size, 0.88em)/1.5 var(--mono-font);
+  background: var(--code-inline-background, var(--sunken));
+  color: var(--code-colour, inherit);
+  padding: var(--code-inline-padding, 0.12em) calc(var(--code-inline-padding, 0.12em) * 2.6);
+  border-radius: var(--code-inline-radius, 4px);
+  tab-size: var(--tab-size, 4);
 }
 
 pre {
-  font: 0.85em/1.5 var(--mono-font);
-  background: var(--sunken);
-  padding: 0.85em 1em;
-  border-radius: 8px;
+  font: var(--code-size, 0.85em)/1.5 var(--mono-font);
+  background: var(--code-block-background, var(--sunken));
+  border: 1px solid var(--code-block-border, transparent);
+  padding: var(--code-block-padding, 0.85em) calc(var(--code-block-padding, 0.85em) * 1.18);
+  border-radius: var(--code-block-radius, 8px);
   overflow-x: auto;
+  white-space: var(--code-wrap, pre);
+  tab-size: var(--tab-size, 4);
   margin: 0 0 1.2em;
 }
 pre code { background: none; padding: 0; font-size: 1em; }
@@ -67,20 +121,68 @@ pre code { background: none; padding: 0; font-size: 1em; }
    ours. */
 pre code.hljs { background: none; padding: 0; }
 
-blockquote {
-  margin: 0 0 1em;
-  padding: 0.1em 0 0.1em 1em;
-  border-left: 3px solid var(--rule);
-  color: color-mix(in srgb, currentColor 70%, transparent);
+/* Line numbers (⚙ §8.3): the bridge adds `data-line` per row; the gutter is
+   generated content, so it never lands in a copied selection. */
+pre.line-numbers { display: flex; gap: 1em; }
+pre.line-numbers > code { flex: 1 1 auto; min-width: 0; overflow-x: auto; }
+.mdv-gutter {
+  flex: 0 0 auto;
+  text-align: right;
+  white-space: pre;
+  opacity: 0.4;
+  font-variant-numeric: tabular-nums;
+  border-right: 1px solid var(--rule);
+  padding-right: 0.7em;
+  /* Kept out of a copied selection: a pasted snippet should be code, not code
+     with a number welded to every line. */
+  -webkit-user-select: none;
+  user-select: none;
 }
 
-table { border-collapse: collapse; margin: 0 0 1.2em; display: block; overflow-x: auto; }
-th, td { border: 1px solid var(--rule); padding: 0.4em 0.7em; text-align: left; }
-th { font-weight: 600; background: var(--sunken); }
+blockquote {
+  margin: 0 0 1em;
+  padding: 0.1em 0 0.1em var(--quote-padding, 1em);
+  border-left: var(--quote-border-width, 3px) solid var(--quote-border-colour, var(--rule));
+  background: var(--quote-background, transparent);
+  font-style: var(--quote-style, normal);
+  color: var(--quote-colour, color-mix(in srgb, currentColor 70%, transparent));
+}
 
-hr { border: none; border-top: 1px solid var(--rule); margin: 2em 0; }
+table {
+  border-collapse: collapse;
+  margin: var(--table-space, 1.2em) 0;
+  display: block;
+  overflow-x: var(--table-overflow, auto);
+  font-size: var(--table-size, 1em);
+}
+th, td {
+  border-style: solid;
+  border-width: var(--table-borders, 1px);
+  border-color: var(--table-border-colour, var(--rule));
+  padding: var(--table-pad-y, 0.4em) var(--table-pad-x, 0.7em);
+  text-align: left;
+}
+th { font-weight: var(--table-header-weight, 600); background: var(--table-header-background, var(--sunken)); }
+tbody tr:nth-child(even) { background: var(--table-zebra, transparent); }
 
-img { max-width: 100%; height: auto; }
+hr {
+  border: none;
+  border-top: var(--rule-thickness, 1px) var(--rule-style, solid) var(--rule-colour, var(--rule));
+  margin: var(--rule-spacing, 2em) 0;
+}
+
+img {
+  max-width: var(--image-max-width, 100%);
+  height: auto;
+  margin-inline: var(--image-align, 0);
+  display: block;
+  border-radius: var(--image-radius, 0);
+  box-shadow: var(--image-shadow, none);
+}
+img[src] { border: var(--image-border, none); }
+/* Caption from alt text (⚙ §8.3): the bridge wraps the image in a figure. */
+figure { margin: 0 0 1.2em; }
+figcaption { font-size: 0.85em; opacity: 0.7; text-align: center; margin-top: 0.4em; }
 /* §4.1: an image the custom scheme could not resolve — most often a relative
    one in a document that has never been saved. The bridge sets the class and a
    title explaining which. */
@@ -96,8 +198,8 @@ img.unresolved {
   color: color-mix(in srgb, currentColor 60%, transparent);
 }
 
-.math-inline, .math-display { font-family: var(--mono-font); }
-.math-display { display: block; margin: 1em 0; text-align: center; }
+.math-inline, .math-display { font-family: var(--mono-font); font-size: var(--math-size, 1em); }
+.math-display { display: block; margin: 1em 0; text-align: var(--math-align, center); }
 /* `pre` and `table` already scroll themselves; a wide display equation must
    too, or one `\begin{matrix}` makes the whole preview scroll sideways
    (measured: scrollWidth 21702 against clientWidth 1200). The scroll container
@@ -109,14 +211,25 @@ img.unresolved {
   overflow-y: hidden;
   padding: 0.25em 0;
 }
-.wikilink.broken { color: #c2410c; text-decoration: underline dotted; }
+.wikilink { color: var(--wiki-colour, inherit); }
+.wikilink.broken { color: var(--wiki-broken-colour, #c2410c); text-decoration: underline dotted; }
 .footnote-ref a { text-decoration: none; }
 .raw-html { display: contents; }
 
 #placeholder { opacity: 0.45; font-style: italic; }
 
 /* ── Maths (§3.4) ─────────────────────────────────────────────────────────── */
-.math-display { margin: 1.2em 0; }
+.math-display { margin: var(--math-space, 1.2em) 0; counter-increment: mathblock; position: relative; }
+.math-display::after {
+  content: "(" counter(mathblock) ")";
+  display: var(--math-numbering, none);
+  position: absolute;
+  right: 0.2em;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 0.85em;
+  opacity: 0.7;
+}
 .katex-display { margin: 0; }
 /* A TeX failure shows in red with its source legible, never blank (§16). */
 .math-error { color: #c2410c; font-family: var(--mono-font); font-size: 0.9em; }
@@ -124,21 +237,21 @@ img.unresolved {
 
 /* ── Callouts (§3.3) ──────────────────────────────────────────────────────── */
 .callout {
-  --accent: #3a6fd8;
+  --accent: var(--callout-note, #3a6fd8);
   margin: 0 0 1.2em;
   border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   border-left: 3px solid var(--accent);
-  border-radius: 7px;
+  border-radius: var(--callout-radius, 7px);
   background: color-mix(in srgb, var(--accent) 7%, transparent);
-  padding: 0.7em 0.95em;
+  padding: var(--callout-padding, 0.7em) calc(var(--callout-padding, 0.7em) * 1.36);
 }
-.callout-tip       { --accent: #1a9c5b; }
-.callout-important { --accent: #8250df; }
-.callout-warning   { --accent: #bf8700; }
-.callout-caution   { --accent: #cf222e; }
+.callout-tip       { --accent: var(--callout-tip, #1a9c5b); }
+.callout-important { --accent: var(--callout-important, #8250df); }
+.callout-warning   { --accent: var(--callout-warning, #bf8700); }
+.callout-caution   { --accent: var(--callout-caution, #cf222e); }
 
 .callout summary {
-  font-weight: 600;
+  font-weight: var(--callout-title-weight, 600);
   color: var(--accent);
   cursor: pointer;
   list-style: none;
@@ -150,7 +263,7 @@ img.unresolved {
    heading that does nothing. */
 .callout summary::before {
   content: "";
-  display: inline-block;
+  display: var(--callout-icon, inline-block);
   width: 0;
   height: 0;
   margin-right: 0.5em;
@@ -171,8 +284,8 @@ img.unresolved {
    modes present a copy elsewhere and hide the original. */
 aside.footnote {
   position: relative;
-  font-size: 0.9em;
-  color: color-mix(in srgb, currentColor 72%, transparent);
+  font-size: var(--footnote-size, 0.9em);
+  color: var(--footnote-colour, color-mix(in srgb, currentColor 72%, transparent));
   border-left: 2px solid var(--rule);
   padding-left: 2.2em;
   margin: 0.6em 0 1.2em;
@@ -196,27 +309,36 @@ body[data-footnotes="margin"] #content aside.footnote { display: none; }
   max-width: var(--measure);
   margin-top: 2.5em;
   padding-top: 1.2em;
-  border-top: 1px solid var(--rule);
-  font-size: 0.9em;
-  color: color-mix(in srgb, currentColor 72%, transparent);
+  border-top: var(--footnote-separator, 1px) solid var(--rule);
+  font-size: var(--footnote-size, 0.9em);
+  color: var(--footnote-colour, color-mix(in srgb, currentColor 72%, transparent));
 }
-.footnote-list { padding-left: 1.4em; }
+#footnotes:not(:empty)::before {
+  content: var(--footnote-heading, "");
+  display: block;
+  font-weight: 600;
+  margin-bottom: 0.6em;
+}
+.footnote-list { padding-left: 1.4em; list-style-type: var(--footnote-marker, decimal); }
 .footnote-list li { margin-bottom: 0.5em; }
 .footnote-list li > *:last-child { margin-bottom: 0; }
-.footnote-back { margin-left: 0.4em; text-decoration: none; }
+.footnote-back { margin-left: 0.4em; text-decoration: none; display: var(--footnote-backlinks, inline); }
 
-/* Sized against the bridge's MARGIN_MIN_WIDTH: the note column plus the body
+/* Sized against the bridge's margin minimum: the note column plus the body
    padding has to leave a readable text column in a pane that is half a laptop
    window, not half a desk display (§3.5). */
-#margin-notes { position: absolute; top: 0; right: 0; width: 13rem; }
+#margin-notes { position: absolute; top: 0; right: 0; width: var(--footnote-margin-width, 13rem); }
 .margin-note {
   position: absolute;
   right: 1.25rem;
-  width: 11.75rem;
+  width: calc(var(--footnote-margin-width, 13rem) - 1.25rem);
   border-left: 2px solid var(--rule);
   font-size: 0.82em;
 }
-body[data-footnotes="margin"] { padding-right: 14.5rem; position: relative; }
+body[data-footnotes="margin"] {
+  padding-right: calc(var(--footnote-margin-width, 13rem) + 1.5rem);
+  position: relative;
+}
 
 /* Margin mode degrades below a pane width; say so rather than look broken. */
 body[data-footnote-degraded="1"] #content::after {
@@ -227,3 +349,16 @@ body[data-footnote-degraded="1"] #content::after {
   font-style: italic;
   opacity: 0.55;
 }
+
+/* ── Front matter (⚙ §8.3) ────────────────────────────────────────────────── */
+#front-matter {
+  margin: 0 0 1.6em;
+  padding: 0.7em 0.9em;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  background: var(--sunken);
+  font-size: 0.85em;
+}
+#front-matter dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0.2em 0.8em; }
+#front-matter dt { font-weight: 600; opacity: 0.75; }
+#front-matter dd { margin: 0; }

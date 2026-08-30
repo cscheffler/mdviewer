@@ -46,11 +46,31 @@ enum SourceTheme {
         }
     }
 
-    /// Derived once. `NSFontManager.convert` is not cheap, and the highlighter
-    /// asks for these on every token of every line it paints (§12).
-    static let bold = NSFont.monospacedSystemFont(ofSize: Editor.baseFont.pointSize, weight: .bold)
-    static let italic = NSFontManager.shared.convert(Editor.baseFont, toHaveTrait: .italicFontMask)
-    static let boldItalic = NSFontManager.shared.convert(bold, toHaveTrait: .italicFontMask)
+    /// Derived once per font, not once per token: `NSFontManager.convert` is
+    /// not cheap, and the highlighter asks for these on every token of every
+    /// line it paints (§12). `fontDidChange` is the only thing that rebuilds
+    /// them, so §8.4's size and family reach the pane without giving that back.
+    private(set) static var bold = Self.derivedBold()
+    private(set) static var italic = Self.derivedItalic()
+    private(set) static var boldItalic = NSFontManager.shared.convert(
+        Self.derivedBold(), toHaveTrait: .italicFontMask)
+
+    private static func derivedBold() -> NSFont {
+        NSFont.monospacedSystemFont(ofSize: Editor.baseFont.pointSize, weight: .bold)
+    }
+    private static func derivedItalic() -> NSFont {
+        NSFontManager.shared.convert(Editor.baseFont, toHaveTrait: .italicFontMask)
+    }
+
+    /// Called by `Editor.baseFont`'s observer. The token cache holds the *old*
+    /// faces, so it has to go with them — a stale cache is how a size change
+    /// leaves every bold span at the previous size.
+    static func fontDidChange() {
+        bold = derivedBold()
+        italic = derivedItalic()
+        boldItalic = NSFontManager.shared.convert(bold, toHaveTrait: .italicFontMask)
+        cache.removeAll()
+    }
 
     private static var cache: [TokenKind: [NSAttributedString.Key: Any]] = [:]
 

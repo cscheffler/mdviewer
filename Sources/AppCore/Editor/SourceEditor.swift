@@ -4,6 +4,7 @@ import SwiftUI
 /// The source pane (§5). Plain text only, one monospace size, find bar on.
 struct SourceEditor: NSViewRepresentable {
     @Environment(Workspace.self) private var workspace
+    @Environment(SettingsStore.self) private var settings
     let tab: TabModel
 
     func makeCoordinator() -> Coordinator { Coordinator(tab: tab) }
@@ -15,6 +16,7 @@ struct SourceEditor: NSViewRepresentable {
         editor.textView.openFiles = { [workspace] urls in
             DocumentActions.open(urls, in: workspace)
         }
+        editor.apply(settings.editorSettings)
         return editor.scrollView
     }
 
@@ -22,6 +24,7 @@ struct SourceEditor: NSViewRepresentable {
     /// caret and the sync position are carried on the `TabModel` (§2.4).
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.show(tab)
+        context.coordinator.editor?.apply(settings.editorSettings)
     }
 
     @MainActor
@@ -154,8 +157,22 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
     let textView: EditorTextView
     let layoutManager = NSTextLayoutManager()
 
-    /// Monospace, one single size, everywhere (§5.1).
-    static let baseFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    /// Monospace, one single size, everywhere (§5.1) — but *which* size and
+    /// family is §8.4's to choose. Mutable rather than a `let` because
+    /// `SourceTheme` derives its bold and italic faces from it and the
+    /// highlighter reads it per token: one source of truth, changed in one
+    /// place, and everything downstream follows.
+    static var baseFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular) {
+        didSet {
+            guard baseFont != oldValue else { return }
+            SourceTheme.fontDidChange()
+        }
+    }
+
+    /// §8.4's line height, as a multiple. Carried on the base attributes, so
+    /// every character has it — including the ones the highlighter repaints.
+    static var lineHeightMultiple: CGFloat = 1.3
+    static var tabWidth: CGFloat = 4
 
     /// What a character with no highlighting on it looks like. `TextFile`
     /// decodes to a plain `String`, so the storage starts with no attributes at
@@ -167,8 +184,26 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
     /// attributes on top of these, so it never has to name a colour for "no
     /// token here". The colours are semantic, so they re-resolve when the
     /// appearance changes with no redraw hook of ours in the path.
-    static let baseAttributes: [NSAttributedString.Key: Any] =
-        [.font: baseFont, .foregroundColor: NSColor.textColor]
+    static var baseAttributes: [NSAttributedString.Key: Any] {
+        [.font: baseFont, .foregroundColor: NSColor.textColor, .paragraphStyle: baseParagraph]
+    }
+
+    /// Rebuilt only when a setting changes: the highlighter sets attributes per
+    /// token, and allocating a paragraph style on each one showed up in §12's
+    /// budget on a large document.
+    static var baseParagraph: NSParagraphStyle = Editor.makeParagraph()
+
+    static func makeParagraph() -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.lineHeightMultiple = lineHeightMultiple
+        // A tab is `tabWidth` *characters* of this monospace face, which is the
+        // only reading that means anything in a fixed-pitch grid.
+        let advance = baseFont.advancement(forGlyph: NSGlyph(baseFont.glyph(withName: "space")))
+        let width = (advance.width > 0 ? advance.width : baseFont.pointSize * 0.6) * tabWidth
+        style.defaultTabInterval = width
+        style.tabStops = []
+        return style.copy() as! NSParagraphStyle
+    }
 
     /// The floor every character carries, applied per bind rather than once at
     /// init: one editor serves every tab (§2.4), so attributes set on the view
@@ -512,6 +547,7 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
         textView.allowsUndo = true
         textView.isEditable = true
         textView.font = Editor.baseFont
+        textView.defaultParagraphStyle = Editor.baseParagraph
         // The view's own defaults, which is what an empty buffer types with —
         // `applyBaseAttributes` covers the characters already in the storage.
         textView.textColor = .textColor
@@ -540,6 +576,63 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
     /// Shows another document. The caret is clamped as it is restored: the
     /// live selection belongs to the document that just left, and carrying it
     /// into a shorter one throws NSRangeException on the next keystroke.
+    /// §8.4, applied to the one editor every tab shares.
+    ///
+    /// The metrics are static because `SourceTheme` and the highlighter derive
+    /// from them, so changing one has to invalidate everything already painted
+    /// — hence the repaint below rather than a plain property write.
+    func apply(_ settings: EditorSettings) {
+        let font = settings.font
+        let metricsChanged = Editor.baseFont != font
+            || Editor.lineHeightMultiple != CGFloat(settings.lineHeight)
+            || Editor.tabWidth != CGFloat(settings.tabWidth)
+
+        Editor.baseFont = font                      // rebuilds the theme's faces
+        Editor.lineHeightMultiple = CGFloat(settings.lineHeight)
+        Editor.tabWidth = CGFloat(settings.tabWidth)
+
+        if metricsChanged {
+            Editor.baseParagraph = Editor.makeParagraph()
+            textView.font = font
+            textView.defaultParagraphStyle = Editor.baseParagraph
+            if let document = boundDocument {
+                // Every character carries the old font in its attributes, so
+                // nothing changes on screen until they are stamped again — and
+                // the highlighter's cached spans describe the old faces, so it
+                // has to run from scratch rather than from its cache.
+                Editor.applyBaseAttributes(to: document.storage)
+                document.highlighter.invalidate()
+                document.highlighter.rebuild(document.storage, visible: visibleCharacterRange)
+            }
+            invalidateAnchorCache()
+            layoutManager.textViewportLayoutController.layoutViewport()
+            textView.needsDisplay = true
+        }
+
+        // Soft wrap. The container has to stop tracking the view's width *and*
+        // be given unbounded width, or the text keeps wrapping at the old one.
+        if let container = textView.textContainer {
+            container.widthTracksTextView = settings.softWrap
+            if !settings.softWrap {
+                container.size = CGSize(width: CGFloat.greatestFiniteMagnitude,
+                                        height: CGFloat.greatestFiniteMagnitude)
+            }
+        }
+        textView.isHorizontallyResizable = !settings.softWrap
+        textView.autoresizingMask = settings.softWrap ? [.width] : []
+        scrollView.hasHorizontalScroller = !settings.softWrap
+
+        // §8.4's substitutions, each individually toggleable and each off by
+        // default because none of them has a model of markdown (§3.2).
+        textView.isContinuousSpellCheckingEnabled = settings.spellCheck
+        textView.isAutomaticQuoteSubstitutionEnabled = settings.smartQuotes
+        textView.isAutomaticDashSubstitutionEnabled = settings.smartDashes
+        textView.isAutomaticTextReplacementEnabled = settings.textReplacement
+        textView.isAutomaticSpellingCorrectionEnabled = settings.spellingCorrection
+        textView.smartInsertDeleteEnabled = settings.smartInsertDelete
+        textView.isAutomaticTextCompletionEnabled = settings.textCompletion
+    }
+
     func bind(to document: Document, selection: NSRange) {
         document.attach(layoutManager)
         boundDocument = document

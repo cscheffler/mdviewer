@@ -14,7 +14,9 @@ struct PreviewPane: NSViewRepresentable {
     /// re-points the document. Without it the coordinator never learns the
     /// document root changed (§4.1).
     let documentURL: URL?
-    @AppStorage(FootnotePlacement.defaultsKey) private var footnotePlacement = FootnotePlacement.endOfDocument
+    /// Resolved from the settings store for *this* document (§8.1), so a
+    /// per-document override reaches the page the same way a global does.
+    let style: PreviewStyle
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -37,8 +39,7 @@ struct PreviewPane: NSViewRepresentable {
         // Public API. A KVC write to `drawsBackground` would raise
         // NSUnknownKeyException the day the private property is renamed.
         webView.underPageBackgroundColor = .textBackgroundColor
-        context.coordinator.show(tab, revision: revision,
-                                 footnoteMode: footnotePlacement.rawValue, in: webView)
+        context.coordinator.show(tab, revision: revision, style: style, in: webView)
         return webView
     }
 
@@ -57,8 +58,7 @@ struct PreviewPane: NSViewRepresentable {
                 webView?.evaluateJavaScript("window.mdv.scrollToEnd()")
             }
         }
-        context.coordinator.show(tab, revision: revision,
-                                 footnoteMode: footnotePlacement.rawValue, in: webView)
+        context.coordinator.show(tab, revision: revision, style: style, in: webView)
     }
 
     @MainActor
@@ -113,8 +113,9 @@ struct PreviewPane: NSViewRepresentable {
         /// The whole of `updateNSView`'s work, on the coordinator rather than
         /// the representable so §13 can drive a tab switch without a SwiftUI
         /// `Context` — the one regression a model-level tab test cannot catch.
-        func show(_ tab: TabModel, revision: Int, footnoteMode: String, in webView: WKWebView) {
+        func show(_ tab: TabModel, revision: Int, style: PreviewStyle, in webView: WKWebView) {
             self.webView = webView
+            wantedStyle = style
             // Save As re-points the document, so the doc root can change under us.
             schemeHandler?.documentDirectory = tab.document.url?.deletingLastPathComponent()
             documentIsSaved = tab.document.url != nil
@@ -152,8 +153,12 @@ struct PreviewPane: NSViewRepresentable {
                 tab.scheduleRender()
             }
 
-            if self.footnoteMode != footnoteMode {
-                self.footnoteMode = footnoteMode
+            // §4.3's fast path: a property change restyles the page in place.
+            // Pushed before the blocks so a settings change that also re-renders
+            // does not paint once with the old values first.
+            pushStyle(style)
+            if self.style.footnoteMode != style.footnoteMode {
+                self.style.footnoteMode = style.footnoteMode
                 apply(tab.rendered?.blocks ?? [], force: true)
             }
             apply(tab.rendered?.blocks ?? [])
@@ -181,6 +186,12 @@ struct PreviewPane: NSViewRepresentable {
             pending = nil
             lastKeys = []
             lastLines = []
+            // A new shell carries the stylesheet's defaults and nothing else,
+            // so every property has to be pushed again. Keeping the old record
+            // would leave the page unstyled with the coordinator believing it
+            // had already been styled — the same class of bug as `lastKeys`.
+            style.variables = [:]
+            style.syntaxTheme = PreviewStyle().syntaxTheme
         }
 
         private func load(_ webView: WKWebView) {
@@ -212,6 +223,10 @@ struct PreviewPane: NSViewRepresentable {
             // would make the surviving page look up to date.
             guard navigation === liveNavigation else { return }
             isReady = true
+            // Before the blocks: the shell is styled by `base.css` alone until
+            // this lands, so applying content first paints the document once at
+            // the defaults and then jumps to the reader's settings.
+            pushStyle(wantedStyle)
             // Whatever the page held before, it holds nothing now — a fresh
             // shell, a reload, or a document's own refresh. Re-send in full.
             apply(tab?.rendered?.blocks ?? pending ?? [], force: true)
@@ -225,9 +240,33 @@ struct PreviewPane: NSViewRepresentable {
         /// made the crossing O(document) on every keystroke — measured at 10k
         /// lines with maths: a 730 KB payload and 70 ms of round trip, against
         /// §12's 250 ms budget for the whole update.
-        /// §3.5's placement mode. M5 moves this into the settings model; for
-        /// now it is app-level so all three modes can be exercised.
-        var footnoteMode: String = FootnotePlacement.endOfDocument.rawValue
+        /// What the page has actually been told, so each push carries only the
+        /// difference. Reset by `forget()`: a fresh shell holds none of it.
+        var style = PreviewStyle()
+
+        /// §4.3: restyling never re-renders. Only the two halves that differ
+        /// cross the bridge, and neither touches a DOM node.
+        private func pushStyle(_ wanted: PreviewStyle) {
+            guard isReady, let webView else { return }
+            if style.variables != wanted.variables {
+                style.variables = wanted.variables
+                webView.callAsyncJavaScript(
+                    "return window.mdv.style(vars);",
+                    arguments: ["vars": wanted.variables], in: nil, in: .page
+                ) { _ in }
+            }
+            if style.syntaxTheme != wanted.syntaxTheme {
+                style.syntaxTheme = wanted.syntaxTheme
+                webView.callAsyncJavaScript(
+                    "return window.mdv.syntaxTheme(name);",
+                    arguments: ["name": wanted.syntaxTheme], in: nil, in: .page
+                ) { _ in }
+            }
+        }
+
+        /// The style the representable last handed over, kept so a page that
+        /// reloads can be restyled without waiting for the next update.
+        private var wantedStyle = PreviewStyle()
 
         func apply(_ blocks: [RenderedBlock], force: Bool = false) {
             guard isReady else { pending = blocks; return }
@@ -250,7 +289,7 @@ struct PreviewPane: NSViewRepresentable {
 
             var payload: [String: Any] = [
                 "keys": keys, "lines": lines, "html": html,
-                "footnoteMode": footnoteMode,
+                "footnoteMode": style.footnoteMode,
                 "documentSaved": documentIsSaved,
             ]
             // Sent with the blocks rather than after them: the page can only
@@ -329,8 +368,8 @@ struct PreviewPane: NSViewRepresentable {
     static let shell = """
     <!doctype html><html><head><meta charset="utf-8">
     <link rel="stylesheet" href="katex/katex.min.css">
-    <link rel="stylesheet" href="highlight/github-light.css" media="(prefers-color-scheme: light)">
-    <link rel="stylesheet" href="highlight/github-dark.css" media="(prefers-color-scheme: dark)">
+    <link id="hl-light" rel="stylesheet" href="highlight/github-light.css" media="(prefers-color-scheme: light)">
+    <link id="hl-dark" rel="stylesheet" href="highlight/github-dark.css" media="(prefers-color-scheme: dark)">
     <link rel="stylesheet" href="preview/base.css">
     </head>
     <body>

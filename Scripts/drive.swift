@@ -280,7 +280,7 @@ let keyCodes: [String: CGKeyCode] = [
     "up": 126, "down": 125, "left": 123, "right": 124,
     "pageup": 116, "pagedown": 121, "home": 115, "end": 119,
     "tab": 48, "space": 49, "escape": 53, "return": 36,
-    "[": 33, "]": 30,
+    "[": 33, "]": 30, ",": 43, ".": 47, "/": 44,
 ]
 
 func press(_ spec: String) {

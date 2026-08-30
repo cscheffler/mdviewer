@@ -14,10 +14,21 @@ struct MDViewerApp: App {
         // workspace for every incoming document — verified, five `open -a`
         // calls left six windows stacked on one another.
         Window("MDViewer", id: Self.mainWindowID) {
-            RootScene(workspace: appDelegate.workspace)
+            RootScene(workspace: appDelegate.workspace, settings: appDelegate.settings)
         }
         .defaultSize(width: 1100, height: 720)
-        .commands { AppCommands(workspace: appDelegate.workspace) }
+        .commands {
+            AppCommands(workspace: appDelegate.workspace, settings: appDelegate.settings)
+        }
+
+        // §8.2. The same two objects the main window holds, so a change made
+        // here reaches the document already on screen with no plumbing between
+        // the scenes.
+        Settings {
+            SettingsView()
+                .environment(appDelegate.workspace)
+                .environment(appDelegate.settings)
+        }
     }
 }
 
@@ -26,11 +37,13 @@ struct MDViewerApp: App {
 /// workspace is on screen (§9.5).
 private struct RootScene: View {
     let workspace: Workspace
+    let settings: SettingsStore
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         RootView()
             .environment(workspace)
+            .environment(settings)
             .task {
                 MainWindow.raise = {
                     openWindow(id: MDViewerApp.mainWindowID)
@@ -45,6 +58,7 @@ private struct RootScene: View {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let workspace = Workspace()
+    let settings = SettingsStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)

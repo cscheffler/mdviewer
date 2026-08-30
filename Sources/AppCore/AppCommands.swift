@@ -3,15 +3,28 @@ import SwiftUI
 /// Menu bar (§9.3). Attach with `.commands { AppCommands(workspace:) }`.
 public struct AppCommands: Commands {
     private let workspace: Workspace
-    @AppStorage(FootnotePlacement.defaultsKey) private var footnotePlacement = FootnotePlacement.endOfDocument
+    private let settings: SettingsStore
 
-    /// §3.5's three modes. M5 moves this into the settings window.
+    /// §3.5's three modes, kept in the View menu as a shortcut to the setting
+    /// the Settings window now owns (§8.3). It writes to whichever scope that
+    /// window is showing, so the menu can never disagree with it.
     private var footnoteBinding: Binding<FootnotePlacement> {
-        Binding(get: { footnotePlacement }, set: { footnotePlacement = $0 })
+        Binding(
+            get: {
+                FootnotePlacement(
+                    rawValue: settings.string("footnotes.placement", for: workspace.activeTab)
+                ) ?? .endOfDocument
+            },
+            set: {
+                settings.set("footnotes.placement", .choice($0.rawValue),
+                             scope: settings.scope, for: workspace.activeTab)
+            }
+        )
     }
 
-    public init(workspace: Workspace) {
+    public init(workspace: Workspace, settings: SettingsStore) {
         self.workspace = workspace
+        self.settings = settings
     }
 
     public var body: some Commands {

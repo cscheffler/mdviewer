@@ -20,6 +20,21 @@ public final class TabModel: Identifiable {
     /// needs, since its shell is reloaded on a switch and starts at the top.
     public var syncLine: Double = 1
 
+    /// §8.3's structural settings, resolved for this document. Changing one
+    /// cannot be a restyle — the markup itself differs — so it re-renders and
+    /// lets §4.2's morph patch in just the nodes that changed.
+    public var renderOptions = RenderOptions() {
+        didSet {
+            guard renderOptions != oldValue else { return }
+            scheduleRender(debounce: .zero)
+        }
+    }
+
+    /// This document's setting overrides (§8.1) — sparse, holding only the
+    /// keys it actually overrides so that unoverridden ones keep tracking the
+    /// global defaults. M6 persists these against path plus fingerprint.
+    public var settingOverrides: [String: SettingValue] = [:]
+
     public init(document: Document) {
         self.document = document
     }
@@ -57,13 +72,19 @@ public final class TabModel: Identifiable {
 
     public func isCurrent(generation: Int) -> Bool { generation == renderGeneration }
 
+    /// §8.5's preview debounce. Stored rather than passed, because the render
+    /// is scheduled from several places that have no view of the settings.
+    public var renderDebounce: Duration = .milliseconds(120)
+
     /// Debounced by default (§4.2); `debounce: .zero` renders immediately, for
     /// the initial load where there is nothing to coalesce.
-    public func scheduleRender(debounce: Duration = .milliseconds(120)) {
+    public func scheduleRender(debounce: Duration? = nil) {
+        let debounce = debounce ?? renderDebounce
         renderTask?.cancel()
         renderGeneration += 1
         let generation = renderGeneration
         let source = document.text
+        let options = renderOptions
         let delay = renderDelay
 
         renderTask = Task { [weak self] in
@@ -74,7 +95,7 @@ public final class TabModel: Identifiable {
             // The AST is built, used and discarded inside this call; only the
             // Sendable RenderResult crosses back (§3.6).
             let result = await Task.detached(priority: .userInitiated) {
-                MarkdownPipeline.render(source)
+                MarkdownPipeline.render(source, options: options)
             }.value
             await delay(generation)
 

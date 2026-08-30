@@ -780,7 +780,7 @@ struct PreviewExtensionsTests {
         func settle(until condition: String) async throws -> Bool {
             for _ in 0..<300 {
                 coordinator.show(tab, revision: tab.document.revision,
-                                 footnoteMode: FootnotePlacement.endOfDocument.rawValue,
+                                 style: PreviewStyle(footnoteMode: FootnotePlacement.endOfDocument.rawValue),
                                  in: webView)
                 try await Task.sleep(for: .milliseconds(10))
                 if try await isTrue(webView, condition) { return true }
@@ -817,7 +817,7 @@ struct PreviewExtensionsTests {
 
         func show(_ tab: TabModel) {
             coordinator.show(tab, revision: tab.document.revision,
-                             footnoteMode: FootnotePlacement.endOfDocument.rawValue, in: webView)
+                             style: PreviewStyle(footnoteMode: FootnotePlacement.endOfDocument.rawValue), in: webView)
         }
         /// SwiftUI re-runs `updateNSView` whenever the tab's render lands.
         func settle(_ tab: TabModel, until needle: String) async throws -> Bool {
@@ -872,7 +872,7 @@ struct PreviewExtensionsTests {
         func settle(_ tab: TabModel, until needle: String) async throws -> Bool {
             for _ in 0..<300 {
                 coordinator.show(tab, revision: tab.document.revision,
-                                 footnoteMode: FootnotePlacement.endOfDocument.rawValue,
+                                 style: PreviewStyle(footnoteMode: FootnotePlacement.endOfDocument.rawValue),
                                  in: webView)
                 try await Task.sleep(for: .milliseconds(20))
                 let text = try await query(

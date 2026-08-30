@@ -7,7 +7,9 @@ import Markdown
 /// `Document` and every `Markup` type are non-Sendable under Swift 6, so no
 /// node may cross an actor boundary (§3.6). Only `RenderResult` comes back.
 public enum MarkdownPipeline {
-    public nonisolated static func render(_ source: String) -> RenderResult {
+    public nonisolated static func render(
+        _ source: String, options: RenderOptions = RenderOptions()
+    ) -> RenderResult {
         let pre = Preprocessor.run(source)
 
         // `.disableSmartOpts` is not optional: cmark's SMART is ON by default
@@ -22,8 +24,15 @@ public enum MarkdownPipeline {
 
         blocks = withFootnotes(blocks, lowering: lowering, pre: pre, warnings: &warnings)
 
-        let renderer = HTMLRenderer()
-        let rendered = renderer.render(blocks)
+        let renderer = HTMLRenderer(options: options)
+        var rendered = renderer.render(blocks)
+
+        // §8.3 Page → Front Matter. Prepended as its own keyed block so §4.2's
+        // morph adds or removes just this one node when the setting changes,
+        // instead of re-keying the document behind it.
+        if options.showFrontMatter, !pre.frontMatter.isEmpty {
+            rendered.insert(frontMatterBlock(pre.frontMatter, renderer), at: 0)
+        }
 
         return RenderResult(
             html: rendered.map(\.html).joined(),
@@ -32,6 +41,19 @@ public enum MarkdownPipeline {
             frontMatter: pre.frontMatter,
             warnings: warnings
         )
+    }
+
+    /// The front-matter keys as a definition list (§8.3). Line 1 is its
+    /// anchor: it is emitted above the first block, so §7's map must not see it
+    /// claiming a line further down the file.
+    private nonisolated static func frontMatterBlock(
+        _ entries: [(key: String, value: String)], _ renderer: HTMLRenderer
+    ) -> RenderedBlock {
+        let rows = entries.map { entry in
+            "<dt>\(renderer.escape(entry.key))</dt><dd>\(renderer.escape(entry.value))</dd>"
+        }.joined()
+        let html = "<div id=\"front-matter\" data-src-line=\"1\" data-src-end=\"1\"><dl>\(rows)</dl></div>"
+        return RenderedBlock(key: HTMLRenderer.contentKey(html), line: 1, html: html)
     }
 
     // MARK: - Footnote placement (§3.5)

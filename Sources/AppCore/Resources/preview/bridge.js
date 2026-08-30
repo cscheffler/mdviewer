@@ -154,7 +154,34 @@
         if (el.dataset.highlighted) continue;
         try { hljs.highlightElement(el); } catch (error) { /* leave it plain */ }
       }
+      const pres = node.matches("pre.line-numbers")
+        ? [node]
+        : Array.from(node.querySelectorAll("pre.line-numbers"));
+      for (const pre of pres) gutter(pre);
     }
+  }
+
+  // §8.3 Code → Line Numbers. The numbers go in a *sibling* of `code`, never
+  // inside it: highlight.js replaces `code`'s innerHTML wholesale, so anything
+  // emitted within it disappears the moment the block is highlighted. Reading
+  // textContent also means the count is right whether or not hljs ran.
+  function gutter(pre) {
+    const code = pre.querySelector("code");
+    if (!code) return;
+    // The trailing newline of a fenced block is not a line.
+    const text = code.textContent.replace(/\n$/, "");
+    const count = text.length === 0 ? 0 : text.split("\n").length;
+    let column = pre.querySelector(":scope > .mdv-gutter");
+    if (count === 0) { if (column) column.remove(); return; }
+    if (!column) {
+      column = document.createElement("span");
+      column.className = "mdv-gutter";
+      column.setAttribute("aria-hidden", "true");
+      pre.insertBefore(column, code);
+    }
+    const wanted = Array.from({ length: count }, (_, i) => i + 1).join("\n");
+    // Guarded so a re-typeset of an unchanged block writes nothing.
+    if (column.textContent !== wanted) column.textContent = wanted;
   }
 
 
@@ -232,7 +259,17 @@
   // half the window — so the old 900 px was unreachable on a laptop and the
   // mode was permanently degraded. This is the body padding plus a readable
   // text column plus the note column.
-  const MARGIN_MIN_WIDTH = 660;
+  const MARGIN_MIN_WIDTH_DEFAULT = 660;
+
+  // §8.3 lets the reader move the width at which margin notes stop fitting.
+  // Read from the custom property rather than passed separately, so there is
+  // one path for every §8.3 value and no second message to keep in step.
+  function marginMinWidth() {
+    const raw = getComputedStyle(document.documentElement)
+      .getPropertyValue("--footnote-margin-minimum");
+    const parsed = parseFloat(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : MARGIN_MIN_WIDTH_DEFAULT;
+  }
 
   // What the last pass produced. Hoisting is "a post-morph pass over changed
   // blocks only" (§3.5): a note whose aside did not change keeps its hoisted
@@ -338,7 +375,7 @@
     // --measure, so testing that would degrade at every width and margin mode
     // would never appear.
     const paneWidth = document.documentElement.clientWidth;
-    const degraded = mode === "margin" && paneWidth < MARGIN_MIN_WIDTH;
+    const degraded = mode === "margin" && paneWidth < marginMinWidth();
     const effective = degraded ? "afterBlock" : mode;
     document.body.dataset.footnotes = effective;
     // The notice explains where the notes went, so a document with none has
@@ -703,6 +740,55 @@
     // §13: the rebuild must have happened off the scroll path, so a map nobody
     // has asked for yet is already warm.
     mapIsWarmForTest: () => knotCache !== null,
+
+    // §4.3: a settings change that is only a custom property never
+    // re-renders. The properties are set on the root element, so they beat the
+    // stylesheet's `:root` defaults without touching a single node.
+    style(vars) {
+      const root = document.documentElement;
+      const seen = new Set();
+      let changed = false;
+      for (const name in vars) {
+        seen.add(name);
+        if (root.style.getPropertyValue(name) !== vars[name]) {
+          root.style.setProperty(name, vars[name]);
+          changed = true;
+        }
+      }
+      // An unset colour arrives as an *absent* key rather than an empty value,
+      // so a property that was set and is now cleared has to be removed here —
+      // otherwise reverting a colour would leave the old one in force.
+      for (const name of Array.from(root.style)) {
+        if (name.startsWith("--") && !seen.has(name)) {
+          root.style.removeProperty(name);
+          changed = true;
+        }
+      }
+      // Margin notes are positioned in script against a width the settings can
+      // move, so a restyle has to re-place them. Every other mode is laid out
+      // by CSS alone and needs nothing here.
+      if (changed && requestedMode === "margin") typeset(placeFootnotes(requestedMode));
+      return changed;
+    },
+
+    // The syntax theme is the one ⚙ setting the page can serve by itself: both
+    // stylesheets are already loaded, so this only decides which one applies.
+    syntaxTheme(name) {
+      const light = document.getElementById("hl-light");
+      const dark = document.getElementById("hl-dark");
+      if (!light || !dark) return false;
+      if (name === "github") {
+        light.media = "all";
+        dark.media = "not all";
+      } else if (name === "github-dark") {
+        light.media = "not all";
+        dark.media = "all";
+      } else {
+        light.media = "(prefers-color-scheme: light)";
+        dark.media = "(prefers-color-scheme: dark)";
+      }
+      return true;
+    },
 
     apply(payload) {
       const keys = payload.keys || [];

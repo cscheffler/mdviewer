@@ -14,6 +14,14 @@ final class HTMLRenderer {
     /// than something the caller has to thread through.
     private var emittedIDs: Set<String> = []
 
+    /// §8.3's structural settings. The renderer is created per render, so this
+    /// is a stored property rather than a parameter on every method.
+    private let options: RenderOptions
+
+    init(options: RenderOptions = RenderOptions()) {
+        self.options = options
+    }
+
     /// Top-level blocks are emitted separately so §4.2 can diff them by content
     /// hash. Nested blocks are inlined into their parent's fragment.
     func render(_ blocks: [Block]) -> [RenderedBlock] {
@@ -165,6 +173,31 @@ final class HTMLRenderer {
         " data-src-line=\"\(lines.start)\" data-src-end=\"\(lines.end)\""
     }
 
+    /// A paragraph holding one image and nothing else, as a captioned figure.
+    /// Returns nil when the paragraph has any other content, so ordinary prose
+    /// with an inline image is untouched.
+    private func figureFragment(_ inlines: [Inline], line: String) -> String? {
+        var image: (source: String, title: String?, alt: [Inline])?
+        for inline in inlines {
+            switch inline {
+            case .image(let source, let title, let alt):
+                if image != nil { return nil }          // two images: not a figure
+                image = (source, title, alt)
+            case .text(let text) where text.trimmingCharacters(in: .whitespaces).isEmpty:
+                continue
+            default:
+                return nil
+            }
+        }
+        guard let image else { return nil }
+        let caption = plainText(image.alt)
+        let rendered = render(Inline.image(source: image.source, title: image.title, alt: image.alt))
+        // No alt text is no caption — but still a figure, so the layout does
+        // not jump when a caption is added to one image among several.
+        let figcaption = caption.isEmpty ? "" : "<figcaption>\(escape(caption))</figcaption>"
+        return "<figure\(line)>\(rendered)\(figcaption)</figure>"
+    }
+
     func fragment(_ block: Block) -> String {
         let line = Self.anchor(block.lines)
         switch block {
@@ -172,11 +205,22 @@ final class HTMLRenderer {
             return "<h\(level)\(line)>\(render(inlines))</h\(level)>"
 
         case .paragraph(let inlines, _):
+            // A caption only makes sense for an image that *is* the paragraph.
+            // Wrapping an inline image mid-sentence would put a `<figure>`
+            // inside a `<p>`, which the parser closes the paragraph to escape —
+            // splitting the sentence around it.
+            if options.imageCaptions, let figure = figureFragment(inlines, line: line) {
+                return figure
+            }
             return "<p\(line)>\(render(inlines))</p>"
 
         case .codeBlock(let language, let code, _):
             let cls = language.map { " class=\"language-\(escape($0))\"" } ?? ""
-            return "<pre\(line)><code\(cls)>\(escape(code))</code></pre>"
+            // The gutter is built in the page, not here: highlight.js replaces
+            // this element's innerHTML, so numbers emitted inside it would be
+            // thrown away the moment the block is highlighted.
+            let gutter = options.lineNumbers ? " class=\"line-numbers\"" : ""
+            return "<pre\(gutter)\(line)><code\(cls)>\(escape(code))</code></pre>"
 
         case .list(let ordered, let start, let tight, let items, _):
             let name = ordered ? "ol" : "ul"
@@ -205,7 +249,11 @@ final class HTMLRenderer {
             return "<blockquote\(line)>\(blocks.map(fragment).joined())</blockquote>"
 
         case .callout(let kind, let title, let collapsed, let blocks, _):
-            let openAttr = collapsed == true ? "" : " open"
+            // `nil` means the source said nothing — `> [!NOTE]` rather than
+            // `[!NOTE]-` or `[!NOTE]+` — so the setting decides. An explicit
+            // marker in the document always wins over the default.
+            let startsClosed = collapsed ?? options.calloutsCollapsed
+            let openAttr = startsClosed ? "" : " open"
             // The title is a run of inlines, not a string: `[!TIP] A *fancy*
             // title` must keep its emphasis in the summary rather than have
             // everything past the first markup demoted into the body (§3.3).
