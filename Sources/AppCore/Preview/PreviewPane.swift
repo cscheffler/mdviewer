@@ -47,9 +47,15 @@ struct PreviewPane: NSViewRepresentable {
             DocumentActions.open(urls, in: workspace)
         }
         // §7: the page is moved by line, not by pixels, so the two panes stay
-        // aligned through a re-render that changes block heights.
-        tab.movePreview = { [weak webView] line in
-            webView?.evaluateJavaScript("window.mdv.scrollToLine(\(line))")
+        // aligned through a re-render that changes block heights. Registered on
+        // every update, because one web view serves every tab (§4.2).
+        tab.movePreview = { [weak webView] target in
+            switch target {
+            case .line(let line):
+                webView?.evaluateJavaScript("window.mdv.scrollToLine(\(line))")
+            case .end:
+                webView?.evaluateJavaScript("window.mdv.scrollToEnd()")
+            }
         }
         context.coordinator.show(tab, revision: revision,
                                  footnoteMode: footnotePlacement.rawValue, in: webView)
@@ -60,10 +66,22 @@ struct PreviewPane: NSViewRepresentable {
         func userContentController(
             _ controller: WKUserContentController, didReceive message: WKScriptMessage
         ) {
-            guard message.name == "sync", let line = message.body as? Double,
-                  let tab, tab.sync.shouldDrive(.preview)
+            guard message.name == "sync", let report = message.body as? [String: Any],
+                  let line = report["line"] as? Double, let tab
             else { return }
-            tab.moveEditor?(line)
+            // Stashed whoever ends up driving: it is what the panes are
+            // restored to after a tab switch (§7.2).
+            tab.syncLine = line
+            // The page says whether a real gesture is behind this scroll; §7.3
+            // hands the wheel over at once when there is, and falls back to the
+            // idle timer when there is not.
+            guard tab.sync.shouldDrive(.preview, userInitiated: report["user"] as? Bool ?? false)
+            else { return }
+            if report["atEnd"] as? Bool == true {
+                tab.moveEditor?(.end)
+            } else {
+                tab.moveEditor?(.line(line))
+            }
         }
 
         weak var webView: WKWebView?
@@ -141,10 +159,17 @@ struct PreviewPane: NSViewRepresentable {
             apply(tab.rendered?.blocks ?? [])
         }
 
+        /// The line to put back once the incoming tab's first render has been
+        /// applied (§7.2). A switch reloads the shell, so the page starts at
+        /// scrollTop 0 while the source pane restores its own position, and the
+        /// two sat about 150 lines apart until whichever pane moved next.
+        private var pendingRestoreLine: Double?
+
         private func adopt(_ tab: TabModel, revision: Int) {
             self.tab = tab
             lastRevision = revision
             loadedURL = tab.document.url
+            pendingRestoreLine = tab.syncLine
             forget()
         }
 
@@ -223,11 +248,19 @@ struct PreviewPane: NSViewRepresentable {
             lastKeys = keys
             lastLines = lines
 
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "keys": keys, "lines": lines, "html": html,
                 "footnoteMode": footnoteMode,
                 "documentSaved": documentIsSaved,
             ]
+            // Sent with the blocks rather than after them: the page can only
+            // find the line once it holds the DOM the anchors come from, and it
+            // holds the target across the typesetting and placement passes that
+            // move everything again (§7.1).
+            if let restore = pendingRestoreLine, isReady {
+                payload["restoreLine"] = restore
+                pendingRestoreLine = nil
+            }
             webView?.callAsyncJavaScript(
                 "return window.mdv.apply(payload);",
                 arguments: ["payload": payload],

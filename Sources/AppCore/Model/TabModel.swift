@@ -11,8 +11,14 @@ public final class TabModel: Identifiable {
     public let document: Document
 
     public var selectedRange = NSRange(location: 0, length: 0)
-    public var editorScroll: Double = 0
-    public var previewScroll: Double = 0
+
+    /// Where both panes sit, as a fractional *source line* (§7.2) — not as
+    /// pixels. TextKit 2's height estimates are replaced as more of the
+    /// document is laid out, so the same offset means a different line before
+    /// and after a tab switch: 2794 px read as line 183.5 going out and 151.1
+    /// coming back. A line survives that, and it is also what the preview
+    /// needs, since its shell is reloaded on a switch and starts at the top.
+    public var syncLine: Double = 1
 
     public init(document: Document) {
         self.document = document
@@ -26,8 +32,12 @@ public final class TabModel: Identifiable {
 
     /// The two panes are separate representables and cannot see each other, so
     /// each registers how it is driven and calls the other through the tab.
-    @ObservationIgnored public var movePreview: ((Double) -> Void)?
-    @ObservationIgnored public var moveEditor: ((Double) -> Void)?
+    ///
+    /// Both are re-registered on every update, never once at creation: one
+    /// editor and one web view serve every tab, so a switch rebinds them
+    /// without either representable passing through `makeNSView` again (§2.4).
+    @ObservationIgnored public var movePreview: ((ScrollTarget) -> Void)?
+    @ObservationIgnored public var moveEditor: ((ScrollTarget) -> Void)?
 
     // MARK: - Rendering
 

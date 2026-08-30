@@ -1047,11 +1047,19 @@ new context, so the second pass proposes nothing.
 ### 7.1 Anchor map
 
 **Preview side.** JavaScript collects `[data-src-line]` elements into a sorted
-array of `(line, offsetTop, height)`, skipping any `[data-footnote]` aside
-entirely — the aside itself as well as its interior (§3.4). Nested blocks that
-repeat their parent's line collapse to one entry. The array must be strictly
-monotonic; §13 asserts it on a footnote-heavy fixture, in every placement
-mode.
+array of `(line, endLine, offsetTop, height)`, skipping any `[data-footnote]`
+aside entirely — the aside itself as well as its interior (§3.4). Nested blocks
+that repeat their parent's line collapse to one entry. The array must be
+strictly monotonic; §13 asserts it on a footnote-heavy fixture, in every
+placement mode.
+
+**The extent is part of the anchor, not decoration.** `endLine` comes from
+`data-src-end` and `height` from the rendered box, and §7.2 needs both: a
+block's own height is what the fraction *inside* it is scaled by. Collecting
+the height and interpolating on `top` alone maps a paragraph written on one
+source line — the normal style for anyone who does not hard-wrap — onto a
+fraction of one line gap, so the follower stalls and then lurches; measured at
+roughly a 50:1 swing in follow velocity.
 
 The map is not built once "after each render" — several things move content
 *without* a render, and each one silently invalidates it:
@@ -1065,16 +1073,26 @@ The map is not built once "after each render" — several things move content
 | A CSS custom property changes (§4.3) | restyles with no render at all |
 | Margin footnotes reposition (§3.5) | notes displace surrounding content |
 
-Map maintenance is therefore **event-driven, not render-driven**: it is patched
-after each keyed morph (§4.2, changed range only), and rebuilt on KaTeX and
-highlight completion, on `ResizeObserver` of the content element, on image and
-font load, and after applying CSS variables. **One observer serves both this
+Map maintenance is therefore **event-driven, not render-driven**: it is
+invalidated by each keyed morph (§4.2), by KaTeX and highlight completion, by
+`ResizeObserver` of the content element, by image and font load, and by applying
+CSS variables — and rebuilt off the scroll path, below. Patching only the
+morph's changed range is the further optimisation the 6 ms measurement does not
+yet make necessary; the invalidation points are the same either way.
+
+**One observer serves both this
 and §3.5's placement threshold** — it watches the root element as well as the
 content element, because the threshold measures the pane while `#content` stops
 growing at `--measure` — and its callback is debounced, since a live drag
-delivers a notification per frame. A rebuild is cheap — one pass over
-block elements — so the correctness cost of rebuilding too often is far below
-the cost of scrolling against a stale map.
+delivers a notification per frame. A rebuild is one pass over block
+elements — 6 ms on a 10,000-line document — so the correctness cost of
+rebuilding too often is far below the cost of scrolling against a stale map.
+It is nevertheless **scheduled off the scroll path**: an invalidation queues the
+rebuild for the next rendering opportunity (falling back to a timer, because
+`requestAnimationFrame` does not fire in a web view that is not being
+composited), so the scroll handler finds a warm map instead of paying 6 ms
+inside a frame. A scroll that beats the callback still rebuilds synchronously;
+correctness first.
 
 **Editor side.** Deriving `(line, yOffset)` from TextKit 2 is *not* free, and
 the spec should not pretend otherwise: `NSTextLayoutManager` lays out lazily
@@ -1088,15 +1106,60 @@ the laid-out region, estimated geometry is used and the result is treated as
 approximate — acceptable, because the target of a scroll is by definition about
 to be laid out.
 
+One layout fragment is one source line, and its frame is that line's own extent,
+so the editor's cache has exactly the shape the preview's map has: a block, then
+the gap to the next. Both sides therefore run **the same interpolation over the
+same kind of array** — `ScrollMap` in Swift, its mirror in `bridge.js` — which
+is what makes §13's parity assertion mean anything. A parity test against an
+interpolator the app does not use proves nothing.
+
+The window is invalidated on an edit, on a rebind, on a change of container
+width, and on each pass of §7.3's settling loop, where the whole point is that
+the fragments have moved.
+
 ### 7.2 Mapping
 
-Both directions interpolate linearly between the two anchors bracketing the
-current position, so scrolling stays smooth rather than snapping block to
-block.
+Both directions interpolate linearly, so scrolling stays smooth rather than
+snapping block to block. The map is a list of **knots**: a block's first line at
+its top, and the first line *past* it at its bottom. Inside a block the fraction
+runs over the block's own `[top, top + height]`; between blocks it runs over the
+gap, which is what the source spends its blank lines on. The two rules meet at a
+shared point, so the map is one continuous piecewise-linear function.
+
+The last block's bottom knot is the **terminal anchor**. Without it everything
+below the last block's top is unmapped, and the final block breaks in both
+directions: a document ending in a 400-line fence reports the fence's first line
+for any position inside it, and a one-block document pins the editor at line 1
+for ever.
+
+Nested blocks repeat and overlap their parent's span, and a block inside a
+collapsed callout is `display: none` and reports a zero box, so the knot
+sequence is **filtered into a monotone one** rather than trusted. Where two
+blocks share a line the lower one wins — the next sibling's top, not the
+previous sibling's bottom.
 
 - **Editor → preview**: topmost visible line + fractional progress through its
   block → interpolate → set `scrollTop`.
 - **Preview → editor**: `scrollTop` → interpolate → line → editor y-offset.
+
+**The line crossing the bridge is 1-indexed**, the origin of `data-src-line`
+(§3.4). The editor's own line *index* counts from zero, and handing that across
+leaves every line one out in both directions — stable, so no round-trip test can
+see it. §13 asserts on the text on screen instead.
+
+**Both ends are aligned, not just the tops.** Sync aligns tops, so the pane
+needing fewer pixels per line runs out of document first and its last sections
+are unreachable from the other pane — measured at four whole sections. When the
+driver is at its own scroll limit it asks the follower for *its* limit rather
+than for a line. The source pane also clamps every target it is given:
+`NSClipView.scroll(to:)` does not constrain the origin, and an unclamped target
+strands the last line mid-pane above empty space, a position the reader cannot
+produce.
+
+**Every line the page can emit must be reachable in the editor**, the terminal
+one past the last block included. A line starting at the very end of the storage
+has no layout fragment to measure; the end of the pane is the answer there,
+rather than ignoring the request.
 
 **Interpolation runs inside the web view for the editor-driven direction.**
 Sending a target line over the JS bridge and letting the page interpolate costs
@@ -1106,11 +1169,55 @@ bounded lag rather than a sub-frame guarantee.
 
 ### 7.3 Loop prevention
 
-A pane becomes the **driver** on direct user input and stays driver until
-250 ms idle. The follower's scroll events are ignored while a programmatic
-scroll is in flight (flag cleared on the next run-loop turn after the
-animation completes). Without this, floating-point drift makes the panes
-walk away from each other.
+A pane becomes the **driver** on direct user input. The follower's scroll events
+are ignored while a programmatic scroll is in flight. Without this, floating-point
+drift makes the panes walk away from each other.
+
+**Genuine user input takes the wheel immediately**; the 250 ms idle timer is
+kept only as a backstop for events neither pane can classify. A gesture refused
+inside the window was dropped and never reconciled, so the panes stayed wherever
+the refusal left them — and trackpad momentum holds the wheel far longer than
+250 ms anyway. Each pane therefore says what it knows about the event behind the
+scroll:
+
+- the **source pane** stamps the reader's input from `scrollWheel` (momentum
+  frames included), the live-scroll notifications a scroller drag posts, and
+  `keyDown`/`mouseDown`. The bounds notification arrives after the event that
+  caused it, so the verdict is a short freshness window rather than a flag;
+- the **page** stamps `wheel`, `keydown` and the pointer events, and reports
+  `user` with each scroll.
+
+**A pane must not report its own scroll**, and a flag alone cannot say so: the
+bounds notification is delivered on the same run-loop turn the flag is cleared
+on, and whichever wins is a matter of load. The source pane therefore also
+remembers the offset it last asked for, and a bounds change that lands on it is
+its own whenever it arrives.
+
+**Nor may a pane report a scroll the *content* caused.** Re-anchoring across a
+morph (§4.2), and any placement or restyle that shortens the document and makes
+the browser clamp `scrollY`, fire the page's scroll listener with nothing
+programmatic in flight: the page became driver and moved the source pane
+although nobody had touched the preview — switching footnotes to margin mode
+drove the editor from line 357 to 338. The programmatic counter is therefore
+raised around all of it.
+
+**A held target belongs to the reader to cancel.** The source pane re-asserts a
+target it was given while TextKit's estimates settle (§7.1); the reader's own
+input releases it at once, *before* the driver test rather than after, since the
+test can refuse — with sync off (§7.4) it always does — and a target that
+survives the refusal simply undoes their scroll. Motion that is not the reader's
+does not release it: laying an incoming document out clamps the clip origin
+repeatedly, and treating that as the reader cancelled the tab-switch restore
+described next.
+
+**A tab switch re-asserts the line, not the pixels.** The shell is reloaded on a
+switch, so the preview starts at the top while the source restores its own
+position; the driving pane's line is stashed on the tab and re-asserted in both
+panes once the first render has been applied. It has to be a *line*: TextKit 2
+re-estimates heights while a tab is away, so the same offset read as line 183.5
+going out and 151.1 coming back. The clamps a rebind provokes are delivered
+synchronously, from inside the rebind, and must not be stashed over the position
+about to be restored.
 
 ### 7.4 Settings
 
@@ -1735,9 +1842,31 @@ screenshot cannot see any of this, and four distinct classes of divergence hid
 behind "it looks right".
 
 **Sync mathematics.** Interpolation as pure functions over synthetic anchor
-maps, including empty and single-anchor edge cases. Anchor-map invalidation is
-tested on a maths-and-image-heavy fixture, not a text-only one — asserting the
-map is rebuilt after KaTeX, after image load, and after a CSS-variable change.
+maps, including empty and single-anchor edge cases, a block spanning many source
+lines, the terminal anchor past the last block, and a nested-and-hidden set that
+is only monotone after filtering. Anchor-map invalidation is tested on a
+maths-and-image-heavy fixture, not a text-only one — asserting the map is
+rebuilt after KaTeX, after image load, and after a CSS-variable change.
+
+The JavaScript and Swift interpolations are cross-checked in both directions, on
+anchors read out of a real page — over a fixture with **uneven blocks**, since a
+document of nothing but one-line blocks cannot tell a map that reads the extent
+from one that ignores it. The check is worth something only because the Swift
+map is the one the source pane itself runs on.
+
+**The line the panes share, by the text on screen.** Driving one pane from the
+other's number and asserting the two numbers agree proves nothing: a 0-versus-1
+origin is stable in both directions. Assert instead that the paragraph at the
+top of the preview is the paragraph on the source pane's top line, read out of
+each pane's own geometry rather than from the number under test.
+
+**Sync wiring.** Each pane's registration must survive a rebind to a *second*
+tab — one editor and one web view serve every tab — asserted by rebinding a
+coordinator and then driving it, not by calling the setup path directly. Plus:
+the reader beating a held target while the driver test refuses; a tab switch
+restoring the line; a switch away from the end of a long document restoring the
+short one; every line reachable; and the driver at its limit asking for the
+follower's limit.
 
 **Editor behaviour.** Pasting styled, smart-quoted text from a rich-text source
 leaves only characters and the highlighter's own attributes in the text

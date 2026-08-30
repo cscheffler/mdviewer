@@ -171,13 +171,24 @@
   function anchors() {
     const out = [];
     const seen = new Set();
+    // Read once. Interleaving a scroll read with each element's box is what
+    // turns one layout into one per anchor (§12).
+    const scrolled = window.scrollY;
     for (const el of content().querySelectorAll("[data-src-line]")) {
       if (el.closest("[data-footnote]")) continue;
       const line = Number(el.getAttribute("data-src-line"));
       if (!Number.isFinite(line) || seen.has(line)) continue;
       seen.add(line);
+      const end = Number(el.getAttribute("data-src-end"));
       const box = el.getBoundingClientRect();
-      out.push({ line, top: box.top + window.scrollY, height: box.height });
+      out.push({
+        line,
+        // The block's last source line, so §7.2 can scale the fraction inside
+        // it by its own height instead of by the line gap to the next block.
+        end: Number.isFinite(end) && end >= line ? end : line,
+        top: box.top + scrolled,
+        height: box.height,
+      });
     }
     return out;
   }
@@ -448,7 +459,10 @@
     // A live drag delivers a notification per frame, and placement measures
     // every reference and every note (§12).
     clearTimeout(geometryTimer);
-    geometryTimer = setTimeout(() => typeset(placeFootnotes(requestedMode)), 80);
+    geometryTimer = setTimeout(() => withoutReporting(() => {
+      typeset(placeFootnotes(requestedMode));
+      reassertHeld();
+    }), 80);
   }
 
   const geometry = new ResizeObserver(geometryChanged);
@@ -464,58 +478,125 @@
   // one message, while pulling the whole anchor map across would cost a round
   // trip per frame (§7.2).
 
-  let anchorCache = null;
+  // The map is a list of *knots*: a block's first line at its top, and the
+  // first line past it at its bottom. Between the two the fraction runs over
+  // the block's own extent, which is what makes a paragraph written on one
+  // source line follow smoothly instead of stalling and then lurching; between
+  // one block's bottom knot and the next block's top knot it runs over the gap
+  // the source spends its blank lines on. The last block's bottom knot is the
+  // terminal anchor, without which everything below the last block's top is
+  // unmapped and the final block breaks in both directions.
+  //
+  // `ScrollMap` in Swift is the same construction over the same anchors, and
+  // §13 asserts the two agree.
+  let knotCache = null;
+  let rebuildScheduled = false;
 
-  function anchorList() {
-    if (!anchorCache) anchorCache = anchors();
-    return anchorCache;
+  function knots(list) {
+    const out = [];
+    for (const a of list) {
+      out.push({ line: a.line, offset: a.top });
+      out.push({ line: Math.max(a.end, a.line) + 1, offset: a.top + Math.max(0, a.height) });
+    }
+    out.sort((x, y) => (x.line === y.line ? x.offset - y.offset : x.line - y.line));
+
+    // Nested blocks repeat and overlap their parent's span (§7.1) — a list's
+    // closing knot sits past every one of its items — so the sequence is
+    // filtered into a monotone one rather than trusted. Where two blocks share
+    // a line the lower one wins: the next sibling's top, not the previous
+    // sibling's bottom.
+    const kept = [];
+    for (const knot of out) {
+      const last = kept[kept.length - 1];
+      if (!last) { kept.push(knot); continue; }
+      if (knot.line === last.line) {
+        if (knot.offset >= last.offset) kept[kept.length - 1] = knot;
+      } else if (knot.offset >= last.offset) {
+        kept.push(knot);
+      }
+    }
+    return kept;
+  }
+
+  function knotList() {
+    if (!knotCache) knotCache = knots(anchors());
+    return knotCache;
   }
 
   // Anything that moves content invalidates the map (§7.1). The events are
   // already funnelled through the morph and the geometry observer, so
   // invalidating there covers KaTeX, highlight.js, images, fonts and resizes.
+  //
+  // The rebuild is one pass over every block element — 6 ms on a 10k-line
+  // document — so it is scheduled rather than left for whoever asks next: on
+  // the scroll path it cost a frame per invalidation, against a warm lookup
+  // under 0.005 ms (§12). A scroll that beats the callback still rebuilds
+  // synchronously; correctness first.
   function invalidateAnchors() {
-    anchorCache = null;
+    knotCache = null;
+    if (rebuildScheduled) return;
+    rebuildScheduled = true;
+    soon(() => {
+      rebuildScheduled = false;
+      if (!knotCache) knotCache = knots(anchors());
+    }, 30);
+  }
+
+  // The next rendering opportunity — or a timer, if there is not going to be
+  // one. `requestAnimationFrame` never fires in a web view that is not being
+  // composited (verified: zero callbacks in 300 ms, while scroll events kept
+  // arriving), and neither a `programmatic` counter that never comes back down
+  // nor a map that is never rebuilt can be allowed to depend on that.
+  function soon(work, fallback) {
+    let done = false;
+    const once = () => { if (done) return; done = true; work(); };
+    requestAnimationFrame(() => requestAnimationFrame(once));
+    setTimeout(once, fallback);
+  }
+
+  // Index of the last knot at or before the query, which both directions need.
+  function span(list, key, value) {
+    let low = 0;
+    let high = list.length - 2;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (list[mid][key] <= value) low = mid; else high = mid - 1;
+    }
+    return low;
   }
 
   function offsetForLine(line, list) {
     if (!list.length) return null;
     const first = list[0];
     const last = list[list.length - 1];
-    if (list.length === 1 || line <= first.line) return first.top;
-    if (line >= last.line) return last.top;
+    if (line <= first.line) return first.offset;
+    if (line >= last.line) return last.offset;
 
-    let low = 0;
-    let high = list.length - 2;
-    while (low < high) {
-      const mid = (low + high + 1) >> 1;
-      if (list[mid].line <= line) low = mid; else high = mid - 1;
-    }
-    const a = list[low];
-    const b = list[low + 1];
+    const index = span(list, "line", line);
+    const a = list[index];
+    const b = list[index + 1];
     const width = b.line - a.line;
-    if (width <= 0) return a.top;
-    return a.top + ((line - a.line) / width) * (b.top - a.top);
+    if (width <= 0) return a.offset;
+    return a.offset + ((line - a.line) / width) * (b.offset - a.offset);
   }
 
   function lineAtOffset(offset, list) {
     if (!list.length) return null;
     const first = list[0];
     const last = list[list.length - 1];
-    if (list.length === 1 || offset <= first.top) return first.line;
-    if (offset >= last.top) return last.line;
+    if (offset <= first.offset) return first.line;
+    if (offset >= last.offset) return last.line;
 
-    let low = 0;
-    let high = list.length - 2;
-    while (low < high) {
-      const mid = (low + high + 1) >> 1;
-      if (list[mid].top <= offset) low = mid; else high = mid - 1;
-    }
-    const a = list[low];
-    const b = list[low + 1];
-    const height = b.top - a.top;
+    const index = span(list, "offset", offset);
+    const a = list[index];
+    const b = list[index + 1];
+    const height = b.offset - a.offset;
     if (height <= 0) return a.line;
-    return a.line + ((offset - a.top) / height) * (b.line - a.line);
+    return a.line + ((offset - a.offset) / height) * (b.line - a.line);
+  }
+
+  function scrollMax() {
+    return Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
   }
 
   // Our own scrolls must not be reported back as user input, or the two panes
@@ -523,21 +604,84 @@
   // scroll event this caused has been delivered.
   let programmatic = 0;
 
+  function release() {
+    soon(() => { programmatic = Math.max(0, programmatic - 1); }, 120);
+  }
+
+  // Everything the *page* does to its own scroll position, as opposed to the
+  // reader: re-anchoring across a morph, and any placement or restyle that
+  // shortens the document and makes the browser clamp `scrollY`. All of it
+  // fires the scroll listener, and all of it read as the reader taking the
+  // wheel — switching footnotes to margin mode drove the source pane from line
+  // 357 to 338, and an edit above the viewport moved it about 300 lines.
+  function withoutReporting(work) {
+    programmatic += 1;
+    try { return work(); } finally { release(); }
+  }
+
   function scrollToLine(line) {
-    const y = offsetForLine(line, anchorList());
+    const y = offsetForLine(line, knotList());
     if (y === null) return;
     programmatic += 1;
     window.scrollTo(0, y);
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => { programmatic = Math.max(0, programmatic - 1); });
-    });
+    release();
+  }
+
+  // §7.2: sync aligns tops, so the pane needing fewer pixels per line runs out
+  // of document first and its last sections are unreachable from the other
+  // pane. When the driver is at its own limit, the follower goes to its limit.
+  function scrollToEnd() {
+    programmatic += 1;
+    window.scrollTo(0, scrollMax());
+    release();
+  }
+
+  // A line to hold while the page settles — the mirror of the editor's held
+  // target (§7.1). A tab switch reloads the shell, so the page comes back at
+  // the top while the source pane restores its own position; the line is
+  // re-asserted after each morph, typeset and placement pass, all of which move
+  // everything that was just measured.
+  let heldLine = null;
+  let holdUntil = 0;
+
+  function holdLine(line) {
+    heldLine = line;
+    holdUntil = performance.now() + 2000;
+    scrollToLine(line);
+  }
+
+  function reassertHeld() {
+    if (heldLine === null) return;
+    if (performance.now() > holdUntil) { heldLine = null; return; }
+    scrollToLine(heldLine);
+  }
+
+  // §7.3 needs to know which scrolls the reader made. A `scroll` event says
+  // nothing about its cause, so the gesture behind it is stamped as it arrives;
+  // the listener runs a frame or more later, hence a freshness window rather
+  // than a flag.
+  let lastUserInput = -Infinity;
+
+  function noteUserInput() {
+    lastUserInput = performance.now();
+    // Their scroll is theirs; stop re-asserting ours over it.
+    heldLine = null;
+  }
+
+  for (const name of ["wheel", "keydown", "mousedown", "touchstart", "pointerdown"]) {
+    window.addEventListener(name, noteUserInput, { passive: true, capture: true });
   }
 
   window.addEventListener("scroll", () => {
     if (programmatic > 0) return;
-    const line = lineAtOffset(window.scrollY, anchorList());
+    const line = lineAtOffset(window.scrollY, knotList());
     if (line === null) return;
-    window.webkit?.messageHandlers?.sync?.postMessage(line);
+    const max = scrollMax();
+    window.webkit?.messageHandlers?.sync?.postMessage({
+      line,
+      atEnd: max > 0 && window.scrollY >= max - 1,
+      user: performance.now() - lastUserInput < 400,
+    });
   }, { passive: true });
 
   window.mdv = {
@@ -546,12 +690,19 @@
     // §7: the page is driven by source line, not by pixels, so the panes stay
     // aligned across a re-render that changes block heights.
     scrollToLine,
-    lineAtTop: () => lineAtOffset(window.scrollY, anchorList()),
-    anchorCount: () => anchorList().length,
+    scrollToEnd,
+    lineAtTop: () => lineAtOffset(window.scrollY, knotList()),
+    anchorCount: () => anchors().length,
     // §13 compares this implementation of §7.2 against the Swift one, so both
-    // are reachable from a test rather than only from the app.
-    anchorsForTest: () => anchorList(),
-    offsetForLineForTest: (line) => offsetForLine(line, anchorList()),
+    // are reachable from a test rather than only from the app. The anchors are
+    // the input both sides build their map from.
+    anchorsForTest: () => anchors(),
+    offsetForLineForTest: (line) => offsetForLine(line, knotList()),
+    lineAtOffsetForTest: (offset) => lineAtOffset(offset, knotList()),
+    knotsForTest: () => knotList(),
+    // §13: the rebuild must have happened off the scroll path, so a map nobody
+    // has asked for yet is already warm.
+    mapIsWarmForTest: () => knotCache !== null,
 
     apply(payload) {
       const keys = payload.keys || [];
@@ -560,13 +711,23 @@
       documentSaved = payload.documentSaved !== false;
       requestedMode = payload.footnoteMode || "endOfDocument";
       const anchor = topAnchor();
-      const result = morph(keys, lines, html);
-      invalidateAnchors();
-      typeset(result.inserted);
-      // Hoisting runs *after* the morph, over the post-morph tree: the morph
-      // diffs freshly emitted HTML in which asides are still inline (§3.5).
-      typeset(placeFootnotes(requestedMode));
-      restore(anchor);
+      const result = withoutReporting(() => {
+        const morphed = morph(keys, lines, html);
+        invalidateAnchors();
+        typeset(morphed.inserted);
+        // Hoisting runs *after* the morph, over the post-morph tree: the morph
+        // diffs freshly emitted HTML in which asides are still inline (§3.5).
+        typeset(placeFootnotes(requestedMode));
+        restore(anchor);
+        // Only when there is a line to put back: the map is one pass over
+        // every block element, and this is the keystroke path (§12).
+        if (payload.restoreLine != null || heldLine !== null) {
+          knotCache = knots(anchors());
+          if (payload.restoreLine != null) holdLine(payload.restoreLine);
+          else reassertHeld();
+        }
+        return morphed;
+      });
       const placeholder = document.getElementById("placeholder");
       if (placeholder) placeholder.hidden = keys.length > 0;
       // `inserted` is for KaTeX and highlight.js, which run over those nodes
