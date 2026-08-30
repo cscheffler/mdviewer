@@ -76,6 +76,33 @@ public struct AppCommands: Commands {
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
             .disabled(workspace.activeTab == nil)
+
+            Divider()
+
+            // §10. Export and print both re-render offscreen at a fixed width,
+            // so neither depends on the window the reader happens to have.
+            Button("Export as HTML…") {
+                if let tab = workspace.activeTab {
+                    ExportActions.exportHTML(tab, settings: settings, in: workspace)
+                }
+            }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .disabled(workspace.activeTab == nil)
+
+            Button("Copy as HTML") {
+                if let tab = workspace.activeTab {
+                    ExportActions.copyAsHTML(tab, settings: settings, in: workspace)
+                }
+            }
+            .disabled(workspace.activeTab == nil)
+
+            Button("Print…") {
+                if let tab = workspace.activeTab {
+                    ExportActions.print(tab, settings: settings, in: workspace)
+                }
+            }
+            .keyboardShortcut("p", modifiers: .command)
+            .disabled(workspace.activeTab == nil)
         }
 
         // A `Window` scene contributes nothing to the Window menu, so with the

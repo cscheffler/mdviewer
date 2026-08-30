@@ -62,8 +62,11 @@ public enum MarkdownPipeline {
         let rows = entries.map { entry in
             "<dt>\(renderer.escape(entry.key))</dt><dd>\(renderer.escape(entry.value))</dd>"
         }.joined()
-        let html = "<div id=\"front-matter\" data-src-line=\"1\" data-src-end=\"\(max(1, end))\">"
-            + "<dl>\(rows)</dl></div>"
+        // §10 wants a `<header>` in the export, and the export serialises this
+        // very element — so it is emitted as one here rather than rewritten on
+        // the way out, which would be a second place for the two to disagree.
+        let html = "<header id=\"front-matter\" data-src-line=\"1\" data-src-end=\"\(max(1, end))\">"
+            + "<dl>\(rows)</dl></header>"
         return RenderedBlock(key: HTMLRenderer.contentKey(html), line: 1, html: html)
     }
 

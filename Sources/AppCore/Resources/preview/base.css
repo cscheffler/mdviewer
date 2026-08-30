@@ -431,3 +431,35 @@ body[data-footnote-degraded="1"] #content::after {
 #front-matter dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0.2em 0.8em; }
 #front-matter dt { font-weight: 600; opacity: 0.75; }
 #front-matter dd { margin: 0; }
+
+/* ── Print (§10) ──────────────────────────────────────────────────────────── */
+@media print {
+  /* The screen palette is appearance-aware; paper is not. Forcing the light
+     side stops a dark-mode preview from printing white-on-black, which is what
+     `print-color-adjust` would otherwise faithfully reproduce. */
+  :root { color-scheme: light; }
+  body {
+    background: #fff;
+    color: #000;
+    padding: 0;
+    /* The measure is a reading-comfort limit for a screen; a printed page has
+       its own margins and the column would otherwise sit in the top-left. */
+    max-width: none;
+  }
+  #content { max-width: none; }
+  /* A block split across a page break is unreadable in exactly the cases where
+     it matters most. */
+  pre, table, blockquote, .callout, figure, .math-display { break-inside: avoid; }
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+  /* A link's destination is lost on paper unless it is written out — but only
+     for real destinations, not for in-page footnote jumps. */
+  a[href^="http"]::after {
+    content: " (" attr(href) ")";
+    font-size: 0.85em;
+    word-break: break-all;
+  }
+  .callout details:not([open]) > *:not(summary) { display: revert; }
+  #margin-notes { position: static; width: auto; }
+  .margin-note { position: static; width: auto; margin: 0.6em 0; }
+  body[data-footnotes="margin"] { padding-right: 0; }
+}

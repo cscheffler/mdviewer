@@ -790,6 +790,72 @@
       return true;
     },
 
+    // §10: what the exporter serialises. The page is deliberately left in
+    // `afterBlock` while this runs, because that is the *pre-hoist* DOM —
+    // §3.5's asides can only move outward, so a serialised post-hoist document
+    // could never be degraded back to after-the-block by a narrow browser
+    // window, and margin mode would be frozen into the file for ever.
+    exportSnapshot(replacements) {
+      // A clone, so nothing here can disturb the page it was taken from. The
+      // rewrites below are destructive and this entry point shares its file
+      // with the live preview.
+      const root = content().cloneNode(true);
+      // §10 embeds local images. Swift reads them from disk and passes them in
+      // here, so the src is rewritten on the *element* rather than by patching
+      // the serialised string — attribute quoting and escaping are the DOM's
+      // problem, not a regular expression's.
+      //
+      // §4.1's "not found" marker is deliberately left alone. It records that
+      // this page could not decode the file, and the exported document carries
+      // the same bytes, so the reader's browser will not manage it either — an
+      // export that quietly dropped the explanation would show a broken image
+      // with nothing to say why. Verified against a PNG with corrupt chunk
+      // CRCs: marked here, and equally unloadable from the data URI.
+      const embedded = replacements || {};
+      for (const img of Array.from(root.querySelectorAll("img"))) {
+        const source = img.getAttribute("src");
+        if (!source || !(source in embedded)) continue;
+        img.setAttribute("src", embedded[source]);
+      }
+      // §10: a wiki-link becomes a relative href with `.md` rewritten to
+      // `.html`; an unresolved one becomes a `<span>`, never a dead link the
+      // reader can click into nothing.
+      for (const link of Array.from(root.querySelectorAll("a.wikilink"))) {
+        const target = link.getAttribute("data-target") || "";
+        if (link.classList.contains("broken")) {
+          const span = document.createElement("span");
+          span.className = link.className;
+          span.textContent = link.textContent;
+          link.replaceWith(span);
+        } else {
+          link.setAttribute("href", target.replace(/\.md$/i, "") + ".html");
+          link.removeAttribute("data-target");
+        }
+      }
+      return {
+        content: root.innerHTML,
+        // Each decides whether a dependency is worth shipping: KaTeX's fonts
+        // are ~200 KB, and a document with no maths should not carry them.
+        hasMath: !!root.querySelector(".math-inline, .math-display"),
+        hasCode: !!root.querySelector("pre code"),
+        hasFootnotes: !!root.querySelector("aside.footnote"),
+        hasCallouts: !!root.querySelector(".callout details"),
+        title: document.title || "",
+        // Resolved against the document directory by the scheme handler, so
+        // Swift has to map them back to files to inline them.
+        images: Array.from(root.querySelectorAll("img")).map((img) => img.getAttribute("src")),
+      };
+    },
+
+    // The exported file's own entry point. Placement runs once on load; the
+    // `ResizeObserver` above then re-runs it on every resize, which is what
+    // lets margin mode degrade in a browser window the author never saw.
+    standalone(mode) {
+      requestedMode = mode || "endOfDocument";
+      typeset(placeFootnotes(requestedMode));
+      return true;
+    },
+
     apply(payload) {
       const keys = payload.keys || [];
       const lines = payload.lines || [];

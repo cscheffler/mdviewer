@@ -283,6 +283,11 @@ public final class Workspace {
         }
     }
 
+    /// Surfaces a failure the reader needs to know about — §10's export
+    /// writes a file, and a write that fails silently is a file they think
+    /// they have.
+    public func report(_ message: String) { alert = .message(message) }
+
     public func clearAlert() { alert = nil }
 
     // MARK: - Tab navigation
