@@ -62,22 +62,24 @@ struct DocumentPane: View {
     var body: some View {
         // `document.revision` is the dependency that makes typing visible:
         // NSTextStorage is not observable, so reading `text` alone never
-        // re-runs this body (§2.4).
+        // re-runs this body (§2.4). The URL is the same trick for Save As,
+        // which re-points the preview's document root (§4.1).
         let revision = tab.document.revision
+        let url = tab.document.url
 
         HSplitView {
             if swapPanes {
                 source
-                preview(revision: revision)
+                preview(revision: revision, url: url)
             } else {
-                preview(revision: revision)
+                preview(revision: revision, url: url)
                 source
             }
         }
     }
 
-    private func preview(revision: Int) -> some View {
-        PreviewPane(tab: tab, revision: revision)
+    private func preview(revision: Int, url: URL?) -> some View {
+        PreviewPane(tab: tab, revision: revision, documentURL: url)
             .frame(minWidth: 240)
     }
 

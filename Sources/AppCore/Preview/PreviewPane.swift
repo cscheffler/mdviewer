@@ -9,6 +9,11 @@ struct PreviewPane: NSViewRepresentable {
     @Environment(Workspace.self) private var workspace
     let tab: TabModel
     let revision: Int
+    /// Never read here: SwiftUI re-runs `updateNSView` when a stored property
+    /// changes, and nothing else in this view's value moves when Save As
+    /// re-points the document. Without it the coordinator never learns the
+    /// document root changed (§4.1).
+    let documentURL: URL?
     @AppStorage(FootnotePlacement.defaultsKey) private var footnotePlacement = FootnotePlacement.endOfDocument
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -53,6 +58,17 @@ struct PreviewPane: NSViewRepresentable {
         private var lastKeys: [String] = []
         private var lastLines: [Int] = []
         private var lastRevision: Int?
+        /// The navigation the DOM will belong to. Two tab switches in quick
+        /// succession leave two loads in flight, and the first one's
+        /// `didFinish` arrives against a page the second is about to discard.
+        private var liveNavigation: WKNavigation?
+        /// The document root the page was loaded for (§4.1).
+        private var loadedURL: URL?
+
+        /// Everything external the coordinator does, as a seam: §4.4's policy
+        /// is the app's only defence against a document opening a URL by
+        /// itself, and a test cannot assert on the user's browser.
+        var openExternally: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
         /// §4.1: a relative image in an unsaved document has no directory to
         /// resolve against, so the bridge explains that rather than leaving a
@@ -81,8 +97,19 @@ struct PreviewPane: NSViewRepresentable {
                 // ever requested and the pane stayed on "Nothing to preview
                 // yet" (§4.2).
                 adopt(tab, revision: revision)
-                webView.load(URLRequest(url: PreviewSchemeHandler.shellURL))
+                load(webView)
                 tab.scheduleRender(debounce: .zero)
+            } else if loadedURL != tab.document.url {
+                // Save As re-points the document root. Every `mdviewer://doc/…`
+                // in the page was resolved against the old one — an image that
+                // failed while the document was untitled still carries §4.1's
+                // unresolved marker and its tooltip — and the morph reuses the
+                // nodes holding them, so re-applying would refetch nothing. A
+                // reload does, and re-pointing the root is a deliberate user
+                // action, which is what §4.2 puts on the structural path.
+                loadedURL = tab.document.url
+                forget()
+                load(webView)
             } else if noteRevision(revision) {
                 // A new revision means the text changed; re-run the debounced
                 // pipeline. The result arrives observably and brings us back
@@ -100,10 +127,22 @@ struct PreviewPane: NSViewRepresentable {
         private func adopt(_ tab: TabModel, revision: Int) {
             self.tab = tab
             lastRevision = revision
+            loadedURL = tab.document.url
+            forget()
+        }
+
+        /// Drops everything this coordinator believes about the page's DOM.
+        /// `lastKeys` above all: it is what stops `apply` re-sending markup,
+        /// so carrying it across a load leaves the page permanently empty.
+        private func forget() {
             isReady = false
             pending = nil
             lastKeys = []
             lastLines = []
+        }
+
+        private func load(_ webView: WKWebView) {
+            liveNavigation = webView.load(URLRequest(url: PreviewSchemeHandler.shellURL))
         }
 
         /// True when this is a revision we have not scheduled a render for.
@@ -113,9 +152,27 @@ struct PreviewPane: NSViewRepresentable {
             return true
         }
 
+        /// A load has started, so the DOM the page holds is already doomed —
+        /// including one this coordinator has just finished populating. Two tab
+        /// switches within a few milliseconds hit exactly that: `didFinish`
+        /// fires for the superseded load, `apply` records its keys, and the
+        /// arriving page then wipes the DOM those keys describe. Every later
+        /// `apply` matched `lastKeys` and sent nothing, leaving the pane blank
+        /// for the rest of the session (§4.2).
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            liveNavigation = navigation
+            forget()
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            // A finish for a superseded load describes a page that is about to
+            // be replaced; anything applied to it is lost, and recording it
+            // would make the surviving page look up to date.
+            guard navigation === liveNavigation else { return }
             isReady = true
-            if let pending { apply(pending, force: true) }
+            // Whatever the page held before, it holds nothing now — a fresh
+            // shell, a reload, or a document's own refresh. Re-send in full.
+            apply(tab?.rendered?.blocks ?? pending ?? [], force: true)
             pending = nil
         }
 
@@ -196,9 +253,15 @@ struct PreviewPane: NSViewRepresentable {
                 return
             }
             decisionHandler(.cancel)
+            // Only an actual click leaves the app. A markdown file is untrusted
+            // input (§4.1) and the CSP has no say over `<meta http-equiv=
+            // "refresh">`, which arrives here as `.other` with no click behind
+            // it — routing that to `NSWorkspace` would let any previewed
+            // document open any URL in the user's browser (§4.4).
+            guard navigationAction.navigationType == .linkActivated else { return }
             switch url.scheme {
             case "http", "https", "mailto":
-                NSWorkspace.shared.open(url)
+                openExternally(url)
             case PreviewSchemeHandler.scheme:
                 // A document-relative link. Open the file it names as a tab
                 // (§9.5) rather than navigating the preview onto it.

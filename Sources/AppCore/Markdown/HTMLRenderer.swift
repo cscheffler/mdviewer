@@ -3,7 +3,17 @@ import Foundation
 /// Render tree to HTML (§3.4). Every block carries `data-src-line` and
 /// `data-src-end`, which are the scroll-sync anchor set (§7) and survive into
 /// the export.
-struct HTMLRenderer {
+final class HTMLRenderer {
+    /// Every `fnref-…` this render has emitted. §3.5 numbers a repeat citation
+    /// `fnref-<id>-2`, which is the same string as the *first* citation of a
+    /// note named `<id>-2`: `A[^a] B[^a] C[^a-2]` emitted `fnref-a-2` twice.
+    /// Two elements sharing an id is invalid HTML, and it reaches §10's export,
+    /// where the second note's back-link returns to the wrong citation.
+    ///
+    /// One renderer renders one document, which is what makes this a set rather
+    /// than something the caller has to thread through.
+    private var emittedIDs: Set<String> = []
+
     /// Top-level blocks are emitted separately so §4.2 can diff them by content
     /// hash. Nested blocks are inlined into their parent's fragment.
     func render(_ blocks: [Block]) -> [RenderedBlock] {
@@ -108,6 +118,45 @@ struct HTMLRenderer {
         occurrence <= 1 ? "fnref-\(id)" : "fnref-\(id)-\(occurrence)"
     }
 
+    /// …and the result is claimed, so a collision with a note whose id merely
+    /// looks like a numbered citation takes the next free suffix instead.
+    private func claimReferenceID(_ id: String, _ occurrence: Int) -> String {
+        let candidate = Self.referenceID(id, occurrence)
+        var claimed = candidate
+        var suffix = 2
+        while !emittedIDs.insert(claimed).inserted {
+            claimed = "\(candidate)-\(suffix)"
+            suffix += 1
+        }
+        return claimed
+    }
+
+    /// §3.3 preserves a document's raw HTML, and §4.1's CSP has no say over
+    /// `<meta http-equiv="refresh">`: it navigates with no script and no click.
+    /// §4.4's policy refuses the navigation, and this makes sure it is never
+    /// attempted — the two together are what stops a file opening a URL in the
+    /// user's browser just by being previewed.
+    static func withoutMetaRefresh(_ raw: String) -> String {
+        guard raw.range(of: "<meta", options: .caseInsensitive) != nil else { return raw }
+        var out = ""
+        var rest = Substring(raw)
+        while let open = rest.range(of: "<meta", options: .caseInsensitive) {
+            out += rest[..<open.upperBound]
+            rest = rest[open.upperBound...]
+            // `<metadata>` is not a meta tag.
+            guard let delimiter = rest.first,
+                  delimiter == ">" || delimiter == "/" || delimiter.isWhitespace,
+                  let close = rest.firstIndex(of: ">")
+            else { continue }
+            let tag = rest[..<rest.index(after: close)].lowercased()
+            if tag.contains("http-equiv"), tag.contains("refresh") {
+                out.removeLast("<meta".count)
+                rest = rest[rest.index(after: close)...]
+            }
+        }
+        return out + rest
+    }
+
     // MARK: - Blocks
 
     /// §3.4: every block element carries its start *and* end line. §7's
@@ -170,7 +219,7 @@ struct HTMLRenderer {
         case .mathDisplay(let tex, _):
             return "<div class=\"math-display\"\(line)>\(escape(tex))</div>"
 
-        case .footnoteDefinition(let id, let blocks, _):
+        case .footnoteDefinition(let id, let number, let blocks, _):
             // No `id` here: §3.5 presents the definition inline, in a trailing
             // section, or in the margin, and only the copy actually on screen
             // may own `fn-…` — two elements sharing it would break the
@@ -180,9 +229,14 @@ struct HTMLRenderer {
             // so the anchor sequence never runs backwards; the definition's own
             // line is kept separately for §7.2's reverse mapping and the export
             // (§3.4).
+            //
+            // The number is the aside's own because `afterBlock` and `margin`
+            // have no `<ol>` to take it from; §3.5's CSS surfaces it there and
+            // the margin clone carries it across (§3.5).
             let origin = blocks.first.map { " data-footnote-line=\"\($0.lines.start)\"" } ?? ""
             return """
-            <aside class="footnote" data-footnote="\(escape(id))"\(origin)\(line)>\
+            <aside class="footnote" data-footnote="\(escape(id))" \
+            data-footnote-number="\(number)"\(origin)\(line)>\
             \(blocks.map(fragment).joined())</aside>
             """
 
@@ -190,7 +244,7 @@ struct HTMLRenderer {
             return "<hr\(line)>"
 
         case .htmlBlock(let raw, _):
-            return "<div class=\"raw-html\"\(line)>\(raw)</div>"
+            return "<div class=\"raw-html\"\(line)>\(Self.withoutMetaRefresh(raw))</div>"
         }
     }
 
@@ -244,9 +298,9 @@ struct HTMLRenderer {
             // One id per *occurrence* (§3.5): two references sharing `fnref-a`
             // is invalid HTML, and the back-link from the second one lands on
             // the first.
-            "<sup class=\"footnote-ref\"><a href=\"#fn-\(escape(id))\" id=\"\(escape(Self.referenceID(id, occurrence)))\" data-footnote-ref=\"\(escape(id))\">\(number)</a></sup>"
+            "<sup class=\"footnote-ref\"><a href=\"#fn-\(escape(id))\" id=\"\(escape(claimReferenceID(id, occurrence)))\" data-footnote-ref=\"\(escape(id))\">\(number)</a></sup>"
         case .mathInline(let tex):     "<span class=\"math-inline\">\(escape(tex))</span>"
-        case .inlineHTML(let raw):     raw
+        case .inlineHTML(let raw):     Self.withoutMetaRefresh(raw)
         case .softBreak:               "\n"
         case .lineBreak:               "<br>"
         }

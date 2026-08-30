@@ -62,6 +62,13 @@ public final class TabModel: Identifiable {
         }
     }
 
-    public var title: String { document.displayName }
+    /// §3.4: front matter's `title` names the tab in preference to the file it
+    /// came from; the filename is kept for the tooltip, which is the only place
+    /// left that still says which file this is. The title arrives with the
+    /// first render, so a tab that has never been shown is still its filename.
+    public var title: String { rendered?.title ?? document.displayName }
+
+    /// What the tab is showing, whatever it calls itself.
+    public var fileName: String { document.displayName }
     public var isDirty: Bool { document.isDirty }
 }

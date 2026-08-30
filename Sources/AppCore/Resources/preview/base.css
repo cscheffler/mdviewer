@@ -18,6 +18,10 @@ body {
   padding: 2rem 2.25rem 6rem;
   font: var(--base-size)/var(--line-height) var(--body-font);
   -webkit-font-smoothing: antialiased;
+  /* `pre`, `table` and `.math-display` scroll themselves; prose has to break
+     instead. One 150-character URL was enough to scroll the *whole* document
+     sideways and take every other block off screen with it. */
+  overflow-wrap: break-word;
 }
 
 #content { max-width: var(--measure); }
@@ -166,11 +170,23 @@ img.unresolved {
 /* Definitions are emitted inline, where afterBlock needs them; the other two
    modes present a copy elsewhere and hide the original. */
 aside.footnote {
+  position: relative;
   font-size: 0.9em;
   color: color-mix(in srgb, currentColor 72%, transparent);
   border-left: 2px solid var(--rule);
-  padding-left: 0.8em;
+  padding-left: 2.2em;
   margin: 0.6em 0 1.2em;
+}
+/* Only `endOfDocument` numbers its notes, from the `<ol>` it builds. The other
+   two show the aside itself — where, with several notes under one block,
+   nothing otherwise ties a body to the superscript citing it (§3.5). The
+   number is emitted on the aside during lowering, so the margin clone carries
+   it across. */
+aside.footnote::before {
+  content: attr(data-footnote-number);
+  position: absolute;
+  left: 0.8em;
+  font-variant-numeric: tabular-nums;
 }
 aside.footnote > *:last-child { margin-bottom: 0; }
 body[data-footnotes="endOfDocument"] #content aside.footnote,

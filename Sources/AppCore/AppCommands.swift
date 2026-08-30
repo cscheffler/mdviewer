@@ -64,7 +64,25 @@ public struct AppCommands: Commands {
                 .keyboardShortcut("0", modifiers: .command)
         }
 
-        CommandMenu("View") {
+        // §5's find bar has no other way to be opened: SwiftUI contributes no
+        // Find menu, so ⌘F reached nothing at all.
+        CommandGroup(after: .textEditing) {
+            Menu("Find") {
+                Button("Find…") { FindCommands.perform(.showFindInterface) }
+                    .keyboardShortcut("f", modifiers: .command)
+                Button("Find Next") { FindCommands.perform(.nextMatch) }
+                    .keyboardShortcut("g", modifiers: .command)
+                Button("Find Previous") { FindCommands.perform(.previousMatch) }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                Button("Use Selection for Find") { FindCommands.perform(.setSearchString) }
+                    .keyboardShortcut("e", modifiers: .command)
+            }
+        }
+
+        // Into SwiftUI's own View menu, not a second one beside it:
+        // `CommandMenu("View")` is a *new* top-level menu, and the bar read
+        // File, Edit, View, View, Navigate.
+        CommandGroup(after: .toolbar) {
             Picker("Footnotes", selection: footnoteBinding) {
                 ForEach(FootnotePlacement.allCases) { Text($0.label).tag($0) }
             }

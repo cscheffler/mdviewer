@@ -82,8 +82,11 @@ struct EditorTests {
     /// Re-parenting the layout manager changes what the view *reads* but
     /// invalidates nothing it has already drawn — no content-change
     /// notification is posted — so the pane went on showing the previous tab's
-    /// text. The frame height is the observable proxy: without the forced
-    /// viewport layout it stayed at the outgoing document's.
+    /// text. The frame height is the observable proxy.
+    ///
+    /// Nothing here may force layout after the bind: `layoutSubtreeIfNeeded()`
+    /// performs exactly the work the bind is supposed to have done, so a test
+    /// that calls it passes with `bind`'s viewport layout deleted.
     @Test("Rebinding lays the new document out instead of keeping the old one drawn")
     func rebindingRelaysOut() {
         let short = Document(file: TextFile(text: "one line"))
@@ -96,10 +99,28 @@ struct EditorTests {
         let before = editor.textView.frame.height
 
         editor.bind(to: long, selection: NSRange(location: 0, length: 0))
-        editor.textView.layoutSubtreeIfNeeded()
 
         #expect(editor.textView.frame.height > before * 2,
-                "400 lines must lay out, not the one line that was there before")
+                "400 lines must lay out on the bind itself, not the one line drawn before")
+    }
+
+    /// SPEC 5: `usesFindBar` puts the bar in the scroll view, but nothing ever
+    /// sent it an action — SwiftUI contributes no Find menu — so ⌘F was dead
+    /// and a 10,000-line document had no way to be searched. The menu item's
+    /// only contract with the text view is the action's raw value in its tag,
+    /// carried down the responder chain.
+    @Test("Find opens the source pane's find bar")
+    func findOpensTheFindBar() {
+        let editor = Editor(document: Document(file: TextFile(text: "alpha beta gamma\n")))
+        #expect(!editor.scrollView.isFindBarVisible)
+
+        let handled = editor.textView.tryToPerform(
+            #selector(NSResponder.performTextFinderAction(_:)),
+            with: FindCommands.sender(for: .showFindInterface)
+        )
+
+        #expect(handled, "nothing in the responder chain answered ⌘F")
+        #expect(editor.scrollView.isFindBarVisible)
     }
 
     /// SPEC 2.4: undo belongs to the document. Shared with the window, ⌘Z in
@@ -122,6 +143,41 @@ struct EditorTests {
         first.undoManager.undo()
         #expect(first.text == "first")
         #expect(second.text == "second")
+    }
+
+    /// SPEC 9.3: the dot means "differs from the file", not "has been edited".
+    /// As a one-way flag it stayed lit after every change had been undone, so a
+    /// buffer identical to the file on disk kept its dot and ⌘W went on warning
+    /// about changes that no longer existed.
+    @Test("Undoing every edit clears the dirty flag; saving moves the baseline")
+    func dirtyFlagFollowsTheSavedState() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mdv-\(UUID().uuidString).md")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try "hello\n".write(to: url, atomically: true, encoding: .utf8)
+
+        let document = try Document.open(url)
+        let tab = TabModel(document: document)
+        let editor = Editor(document: document)
+        let coordinator = SourceEditor.Coordinator(tab: tab)
+        editor.textView.delegate = coordinator
+        editor.textView.setSelectedRange(NSRange(location: document.storage.length, length: 0))
+
+        type("world", into: editor.textView)
+        #expect(document.isDirty)
+
+        while document.undoManager.canUndo { document.undoManager.undo() }
+        #expect(document.text == "hello\n")
+        #expect(!document.isDirty, "a buffer identical to the file is not dirty")
+
+        // The baseline is the file, so it moves when the file does: undoing
+        // past a save leaves the buffer differing from what is now on disk.
+        type("!", into: editor.textView)
+        try document.save()
+        #expect(!document.isDirty)
+        document.undoManager.undo()
+        #expect(document.text == "hello\n")
+        #expect(document.isDirty)
     }
 
     /// SPEC 5 / 11: `TextFile` decodes to a plain `String`, so the storage

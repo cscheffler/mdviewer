@@ -331,6 +331,48 @@ struct PreviewExtensionsTests {
         """))
     }
 
+    /// SPEC 4: `pre`, `table` and `.math-display` scroll themselves, and prose
+    /// has to break instead — one long URL was enough to scroll the whole
+    /// document sideways and take every other block off screen with it.
+    @Test("A long unbreakable token wraps instead of scrolling the document")
+    func longTokenWrapsRatherThanScrolls() async throws {
+        let token = "https://example.com/" + String(repeating: "a", count: 150)
+        let webView = try await page(
+            "Before.\n\n\(token)\n\nAnd `\(token)` inline.\n\n```\n\(token)\n```\n",
+            width: 700
+        )
+        #expect(try await isTrue(webView, """
+        document.documentElement.scrollWidth <= document.documentElement.clientWidth
+        """))
+        // …and a fenced line is still not rewrapped: it scrolls in its own
+        // block, which highlight.js's theme makes the `code` element.
+        #expect(try await isTrue(webView, """
+        (() => { const code = document.querySelector('pre code');
+          return code.getClientRects().length === 1 && code.scrollWidth > code.clientWidth; })()
+        """))
+    }
+
+    /// SPEC 3.4: KaTeX lays its output out as inline-blocks, and a break is
+    /// allowed after one whatever follows — so a sentence ending in maths wrapped
+    /// its full stop onto a line of its own.
+    @Test("Punctuation after inline maths stays on the line the maths is on")
+    func punctuationDoesNotOrphanAfterMaths() async throws {
+        let webView = try await page("Value $x_{1}+x_{2}+x_{3}+x_{4}$.\n", width: 700)
+        // Narrow enough that the browser must take any break it is offered.
+        #expect(try await isTrue(webView, """
+        (() => {
+          const p = document.querySelector('#content p');
+          p.style.width = '20px';
+          const math = p.querySelector('.math-inline');
+          const tail = math.nextSibling;
+          const range = document.createRange();
+          range.setStart(tail, 0);
+          range.setEnd(tail, 1);
+          return range.getBoundingClientRect().top < math.getBoundingClientRect().bottom;
+        })()
+        """))
+    }
+
     @Test("Fenced code is highlighted by language")
     func codeHighlighted() async throws {
         let webView = try await page("```swift\nlet x = 1\n```\n")
@@ -515,6 +557,17 @@ struct PreviewExtensionsTests {
         #expect(try await query(webView, "document.querySelectorAll('#margin-notes .margin-note').length") == "0")
     }
 
+    /// …and the notice says where the notes went, so a document that has none
+    /// has nothing to say: in a narrow pane every document was carrying a
+    /// complaint about a setting that was not affecting it.
+    @Test("A document with no footnotes shows no degradation notice")
+    func noFootnotesNoDegradationNotice() async throws {
+        let bare = try await page("# Title\n\nNo notes here.\n", width: 500, footnotes: .margin)
+        #expect(try await query(bare, "document.body.dataset.footnoteDegraded") == "")
+        let noted = try await page(Self.footnoteDoc, width: 500, footnotes: .margin)
+        #expect(try await query(noted, "document.body.dataset.footnoteDegraded") == "1")
+    }
+
     /// …but the threshold has to be one a *half-window* pane reaches. At 900 px
     /// margin mode was unreachable on a laptop, so one of §3.5's three modes
     /// was permanently degraded.
@@ -525,6 +578,78 @@ struct PreviewExtensionsTests {
         #expect(try await query(webView, "document.querySelectorAll('#margin-notes .margin-note').length") == "1")
         // The text column still has room to be read in.
         #expect(try await isTrue(webView, "document.getElementById('content').clientWidth >= 300"))
+    }
+
+    /// SPEC 3.4/7.2: `contentKey` elides the definition line precisely so an
+    /// aside survives a line shift — which is what makes patching the surviving
+    /// node's `data-footnote-line` necessary. Left out of the shift it named
+    /// the line the definition sat on when it was first rendered, for ever, and
+    /// that attribute exists for the reverse mapping and the export.
+    @Test("A surviving aside has its definition line shifted with the rest")
+    func footnoteDefinitionLineIsShifted() async throws {
+        let source = "Ref[^a]\n\nMore.\n\n[^a]: The body.\n"
+        let webView = try await page(source, footnotes: .afterBlock)
+        let aside = "document.querySelector('#content aside.footnote')"
+        #expect(try await query(webView, "\(aside).dataset.footnoteLine") == "5")
+        _ = try await webView.evaluateJavaScript("\(aside).dataset.mark = 'kept'")
+
+        try await apply("\n" + source, to: webView, footnotes: .afterBlock)
+
+        #expect(try await query(webView, "\(aside).dataset.mark") == "kept",
+                "the aside must survive the shift, or nothing needs patching")
+        #expect(try await query(webView, "\(aside).dataset.srcLine") == "2")
+        #expect(try await query(webView, "\(aside).dataset.footnoteLine") == "6")
+    }
+
+    /// SPEC 3.5: only `endOfDocument` numbers its notes, from the `<ol>` it
+    /// builds — so in the other two modes nothing tied a note body to the
+    /// superscript citing it. The number is emitted on the aside, which means
+    /// the margin clone carries it too.
+    @Test("A note shows its number in the modes that build no list")
+    func notesShowTheirNumberWithoutAList() async throws {
+        let source = "One[^a] and two[^b].\n\n[^a]: First.\n[^b]: Second.\n"
+
+        let after = try await page(source, footnotes: .afterBlock)
+        #expect(try await query(after, """
+        Array.from(document.querySelectorAll('#content aside.footnote'))
+             .map(n => getComputedStyle(n, '::before').content).join(',')
+        """) == "\"1\",\"2\"")
+
+        let margin = try await page(source, width: 1200, footnotes: .margin)
+        #expect(try await query(margin, """
+        Array.from(document.querySelectorAll('#margin-notes .margin-note'))
+             .map(n => getComputedStyle(n, '::before').content).join(',')
+        """) == "\"1\",\"2\"")
+    }
+
+    /// SPEC 3.5/7.1: placement is not a render-time decision. The threshold
+    /// measures the pane, so dragging the split changes the answer with no
+    /// render in sight — a pane widened out of the degraded state kept its
+    /// notice until the next keystroke, and a narrowed one left its notes in a
+    /// margin that no longer existed.
+    @Test("Resizing the pane re-places the footnotes with no new render")
+    func resizeReplacesFootnotes() async throws {
+        let webView = try await page(Self.footnoteDoc, width: 1200, footnotes: .margin)
+        #expect(try await query(webView, "document.body.dataset.footnotes") == "margin")
+
+        func settle(until condition: String) async throws -> Bool {
+            for _ in 0..<100 {
+                if try await isTrue(webView, condition) { return true }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return false
+        }
+
+        webView.frame = CGRect(x: 0, y: 0, width: 480, height: 900)
+        #expect(try await settle(until: "document.body.dataset.footnoteDegraded === '1'"),
+                "a pane narrowed past the threshold has to degrade by itself")
+        #expect(try await query(webView, "document.querySelectorAll('.margin-note').length") == "0")
+
+        webView.frame = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        #expect(try await settle(until: "document.body.dataset.footnotes === 'margin'"),
+                "…and come back when there is room again")
+        #expect(try await isTrue(webView, "document.querySelectorAll('.margin-note').length > 0"))
+        #expect(try await query(webView, "document.body.dataset.footnoteDegraded") == "")
     }
 
     // MARK: - Anchor map (§7.1)
@@ -623,6 +748,107 @@ struct PreviewExtensionsTests {
         #expect(try await query(webView, "document.querySelector('img').getAttribute('src')")
                 == "mdviewer://doc/pic.png")
         #expect(try await query(webView, "document.querySelector('img').title").contains("Save the document"))
+    }
+
+    /// SPEC 4.1/9.6: an untitled document has no directory for
+    /// `mdviewer://doc/…` to resolve against, so its relative images fail
+    /// closed. Save As gives it one — but the keyed morph reuses the very nodes
+    /// holding those failed images, so re-applying refetches nothing and the
+    /// unresolved marker and its tooltip would stay for the life of the tab.
+    @Test("Saving an untitled document fetches the images it could not resolve")
+    func savingResolvesRelativeImages() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mdv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let png = """
+        iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==
+        """
+        try Data(base64Encoded: png)!.write(to: directory.appendingPathComponent("pic.png"))
+
+        let coordinator = PreviewPane.Coordinator()
+        let configuration = WKWebViewConfiguration()
+        let handler = PreviewSchemeHandler { PreviewPane.shell }
+        Self.handlers.append(handler)
+        configuration.setURLSchemeHandler(handler, forURLScheme: PreviewSchemeHandler.scheme)
+        coordinator.schemeHandler = handler
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                                configuration: configuration)
+        webView.navigationDelegate = coordinator
+
+        let tab = TabModel(document: Document(file: TextFile(text: "![a picture](pic.png)\n")))
+        func settle(until condition: String) async throws -> Bool {
+            for _ in 0..<300 {
+                coordinator.show(tab, revision: tab.document.revision,
+                                 footnoteMode: FootnotePlacement.endOfDocument.rawValue,
+                                 in: webView)
+                try await Task.sleep(for: .milliseconds(10))
+                if try await isTrue(webView, condition) { return true }
+            }
+            return false
+        }
+
+        #expect(try await settle(until: "!!document.querySelector('img.unresolved')"),
+                "an untitled document cannot resolve a relative image")
+
+        try tab.document.save(to: directory.appendingPathComponent("doc.md"))
+
+        #expect(try await settle(until: "(document.querySelector('img')?.naturalWidth ?? 0) > 0"),
+                "the image has to be fetched again against the new document root")
+        #expect(try await isTrue(webView, "!document.querySelector('img.unresolved')"))
+    }
+
+    /// SPEC 4.2: a tab switch is a load, and two switches within a few
+    /// milliseconds leave two loads in flight. The superseded one's `didFinish`
+    /// recorded the keys it had just applied; the arriving page then wiped the
+    /// DOM those keys described, so every later apply matched `lastKeys`, sent
+    /// nothing, and the pane stayed blank for the rest of the session.
+    @Test("A tab switch that lands mid-load still renders the document")
+    func rapidTabSwitchStillRenders() async throws {
+        let coordinator = PreviewPane.Coordinator()
+        let configuration = WKWebViewConfiguration()
+        let handler = PreviewSchemeHandler { PreviewPane.shell }
+        Self.handlers.append(handler)
+        configuration.setURLSchemeHandler(handler, forURLScheme: PreviewSchemeHandler.scheme)
+        coordinator.schemeHandler = handler
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                                configuration: configuration)
+        webView.navigationDelegate = coordinator
+
+        func show(_ tab: TabModel) {
+            coordinator.show(tab, revision: tab.document.revision,
+                             footnoteMode: FootnotePlacement.endOfDocument.rawValue, in: webView)
+        }
+        /// SwiftUI re-runs `updateNSView` whenever the tab's render lands.
+        func settle(_ tab: TabModel, until needle: String) async throws -> Bool {
+            for _ in 0..<750 {
+                show(tab)
+                try await Task.sleep(for: .milliseconds(2))
+                let text = try await query(
+                    webView, "document.getElementById('content')?.textContent ?? ''")
+                if text.contains(needle) { return true }
+            }
+            return false
+        }
+
+        // A cold web view spends its first load launching a web process, which
+        // is far longer than the race is wide; the reported switch happens in
+        // an established session.
+        let warm = TabModel(document: Document(file: TextFile(text: "# Warm\n")))
+        #expect(try await settle(warm, until: "Warm"))
+
+        // The window in which the first shell finishes while the second is
+        // still loading is a few milliseconds wide, so the switch is repeated
+        // across a spread of gaps rather than trusted to hit it once.
+        for (trial, gap) in [1, 2, 3, 5, 8, 12].enumerated() {
+            let first = TabModel(document: Document(file: TextFile(text: "# Alpha \(trial)\n")))
+            let second = TabModel(document: Document(file: TextFile(text: "# Bravo \(trial)\n")))
+            show(first)
+            try await Task.sleep(for: .milliseconds(gap))
+            show(second)
+            #expect(try await settle(second, until: "Bravo \(trial)"),
+                    "\(gap) ms between switches: the tab switched to has to render")
+        }
     }
 
     /// SPEC 4.2/4.1: one web view serves every tab. Opening a second document
@@ -763,5 +989,74 @@ struct PreviewSchemeHandlerTests {
         let handler = PreviewSchemeHandler { "" }
         handler.documentDirectory = nil
         #expect(handler.resolve(try docURL("pic.png")) == nil)
+    }
+}
+
+
+/// §4.4: the navigation policy is the app's only defence against a document
+/// navigating on its own — and a markdown file is untrusted input (§4.1).
+@MainActor
+@Suite("Preview navigation policy")
+struct PreviewNavigationPolicyTests {
+    /// `WKNavigationAction` cannot be constructed with a request and a type,
+    /// and both are exactly what the policy turns on.
+    private final class StubAction: WKNavigationAction {
+        private let target: URL
+        private let type: WKNavigationType
+
+        init(_ url: String, _ type: WKNavigationType) {
+            self.target = URL(string: url)!
+            self.type = type
+            super.init()
+        }
+
+        override var request: URLRequest { URLRequest(url: target) }
+        override var navigationType: WKNavigationType { type }
+    }
+
+    private final class Outcome {
+        var policy: WKNavigationActionPolicy?
+        var opened: [URL] = []
+    }
+
+    private func decide(_ url: String, _ type: WKNavigationType) -> Outcome {
+        let outcome = Outcome()
+        let coordinator = PreviewPane.Coordinator()
+        coordinator.openExternally = { outcome.opened.append($0) }
+        coordinator.openFiles = { _ in }
+        coordinator.webView(WKWebView(), decidePolicyFor: StubAction(url, type)) {
+            outcome.policy = $0
+        }
+        return outcome
+    }
+
+    /// The CSP covers script; it says nothing about `<meta http-equiv=
+    /// "refresh">`, which navigates with no click at all and arrives here as
+    /// `.other`. Without a navigation-type check, previewing a file was enough
+    /// to open any URL in the user's browser.
+    @Test("A document that navigates by itself opens nothing")
+    func unclickedNavigationOpensNothing() {
+        for type in [WKNavigationType.other, .formSubmitted, .reload] {
+            let outcome = decide("https://example.com/pwned", type)
+            #expect(outcome.policy == .cancel)
+            #expect(outcome.opened.isEmpty, "\(type.rawValue) is not a click")
+        }
+        #expect(decide("mailto:someone@example.com", .other).opened.isEmpty)
+    }
+
+    @Test("A clicked link is handed to the browser and never navigates the pane")
+    func clickedLinkOpensExternally() {
+        let outcome = decide("https://example.com/", .linkActivated)
+        #expect(outcome.policy == .cancel)
+        #expect(outcome.opened.map(\.absoluteString) == ["https://example.com/"])
+        #expect(decide("mailto:someone@example.com", .linkActivated).opened.count == 1)
+    }
+
+    /// The footnote back-link mechanism (§4.4).
+    @Test("An in-page fragment of the shell is allowed")
+    func fragmentsNavigate() {
+        let shell = PreviewSchemeHandler.shellURL.absoluteString
+        #expect(decide(shell + "#fn-a", .linkActivated).policy == .allow)
+        #expect(decide(shell, .other).policy == .allow)
     }
 }

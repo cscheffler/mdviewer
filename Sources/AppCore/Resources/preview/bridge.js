@@ -65,11 +65,21 @@
     return { inserted, missing };
   }
 
+  // `data-footnote-line` shifts with the rest. `contentKey` elides it so an
+  // aside survives a line shift (§4.2), which is exactly why the surviving node
+  // has to be patched: left alone it names the line the definition used to be
+  // on, and that attribute exists for §7.2's reverse mapping and §10's export.
+  // The delta is the *referring* block's, so an edit that falls between a
+  // reference and its definition is only exact again when that block is next
+  // re-emitted.
+  const LINE_ATTRIBUTES = ["data-src-line", "data-src-end", "data-footnote-line"];
+
   function shiftLines(node, delta) {
     if (!delta) return;
-    const targets = [node, ...node.querySelectorAll("[data-src-line], [data-src-end]")];
+    const selector = LINE_ATTRIBUTES.map((name) => "[" + name + "]").join(", ");
+    const targets = [node, ...node.querySelectorAll(selector)];
     for (const el of targets) {
-      for (const name of ["data-src-line", "data-src-end"]) {
+      for (const name of LINE_ATTRIBUTES) {
         const value = Number(el.getAttribute(name));
         if (el.hasAttribute(name) && !Number.isNaN(value)) {
           el.setAttribute(name, value + delta);
@@ -127,6 +137,14 @@
           el.textContent = tex;
         }
         el.dataset.typeset = "1";
+        // KaTeX lays its output out as inline-blocks, and a line break is
+        // allowed after one whatever follows it — so a sentence ending in
+        // maths could wrap its full stop onto a line of its own. U+2060 is the
+        // "no break here" character, and joins the maths to whatever punctuation
+        // comes next.
+        if (!el.classList.contains("math-display")) {
+          el.appendChild(document.createTextNode("\u2060"));
+        }
       }
 
       const code = node.matches("pre > code")
@@ -312,7 +330,10 @@
     const degraded = mode === "margin" && paneWidth < MARGIN_MIN_WIDTH;
     const effective = degraded ? "afterBlock" : mode;
     document.body.dataset.footnotes = effective;
-    document.body.dataset.footnoteDegraded = degraded ? "1" : "";
+    // The notice explains where the notes went, so a document with none has
+    // nothing to explain — it read as a complaint about a setting that was not
+    // affecting it.
+    document.body.dataset.footnoteDegraded = degraded && asides.length ? "1" : "";
 
     // Only the copy actually on screen may own `fn-…`; two elements sharing
     // it would break the reference link.
@@ -404,6 +425,38 @@
     return fresh;
   }
 
+  // ── Geometry (§3.5, §7.1) ────────────────────────────────────────────────
+  // Placement is not a render-time decision. §3.5's threshold measures the
+  // *pane*, so dragging the split or resizing the window changes the answer
+  // with no render in sight: a pane widened out of the degraded state kept its
+  // notice until the next keystroke, and a narrowed one left the notes in a
+  // margin that no longer existed. Margin mode also has to re-measure — the
+  // reference a note aligns with moves when the text rewraps.
+  //
+  // §7.1 asks for a `ResizeObserver` on the content element for the same
+  // reason, so this is the one observer both use; the anchor map is read
+  // straight off the DOM by `anchors()`, so there is nothing of it to rebuild
+  // here yet.
+
+  // The mode as *requested*. `placed.mode` is the effective one, so re-running
+  // from that would leave a degraded pane in `afterBlock` for ever.
+  let requestedMode = "endOfDocument";
+  let geometryTimer = 0;
+
+  function geometryChanged() {
+    // A live drag delivers a notification per frame, and placement measures
+    // every reference and every note (§12).
+    clearTimeout(geometryTimer);
+    geometryTimer = setTimeout(() => typeset(placeFootnotes(requestedMode)), 80);
+  }
+
+  const geometry = new ResizeObserver(geometryChanged);
+  // The root element, because the threshold is the pane's width and #content
+  // stops growing at --measure; the content element, because §7.1 rebuilds on
+  // anything that moves it, an image or a font arriving included.
+  geometry.observe(document.documentElement);
+  geometry.observe(content());
+
   window.mdv = {
     anchors,
     apply(payload) {
@@ -411,12 +464,13 @@
       const lines = payload.lines || [];
       const html = payload.html || {};
       documentSaved = payload.documentSaved !== false;
+      requestedMode = payload.footnoteMode || "endOfDocument";
       const anchor = topAnchor();
       const result = morph(keys, lines, html);
       typeset(result.inserted);
       // Hoisting runs *after* the morph, over the post-morph tree: the morph
       // diffs freshly emitted HTML in which asides are still inline (§3.5).
-      typeset(placeFootnotes(payload.footnoteMode || "endOfDocument"));
+      typeset(placeFootnotes(requestedMode));
       restore(anchor);
       const placeholder = document.getElementById("placeholder");
       if (placeholder) placeholder.hidden = keys.length > 0;

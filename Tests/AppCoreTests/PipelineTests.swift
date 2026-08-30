@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import AppCore
 
@@ -37,7 +38,7 @@ struct PipelineTests {
             case .table(_, let head, let rows, _):
                 total + head.reduce(0) { $0 + inInlines($1) }
                       + rows.reduce(0) { sum, row in sum + row.reduce(0) { $0 + inInlines($1) } }
-            case .blockQuote(let blocks, _), .footnoteDefinition(_, let blocks, _):
+            case .blockQuote(let blocks, _), .footnoteDefinition(_, _, let blocks, _):
                 total + fillerCount(blocks)
             case .callout(_, let title, _, let blocks, _):
                 total + inInlines(title ?? []) + fillerCount(blocks)
@@ -243,6 +244,37 @@ struct PipelineTests {
         #expect(out.range(of: "After.")!.lowerBound > asideAt)
     }
 
+    /// SPEC 3.5/10: `fnref-<id>-2` for a note named `a` is the same string as
+    /// the first citation of a note named `a-2`, so this exact document emitted
+    /// the id twice. Two elements sharing one id is invalid HTML, and it
+    /// reaches the export, where a back-link then returns to the wrong
+    /// citation.
+    @Test("A note named like a repeat citation gets its own reference id")
+    func referenceIDsNeverCollide() {
+        let out = html("A[^a] B[^a] C[^a-2]\n\n[^a]: one.\n[^a-2]: two.\n")
+        let ids = out.components(separatedBy: " id=\"").dropFirst().map { String($0.prefix { $0 != "\"" }) }
+        #expect(ids.count == 3)
+        #expect(Set(ids).count == ids.count, "duplicate ids in one document: \(ids)")
+        // The first citation of each note keeps the id anything else links to.
+        #expect(ids.contains("fnref-a"))
+        #expect(ids.contains("fnref-a-2"))
+    }
+
+    /// SPEC 3.5: `endOfDocument` numbers its notes from the `<ol>` it builds,
+    /// so the other two modes had nothing at all — with several notes under one
+    /// block, no way to tell which body belonged to which superscript.
+    @Test("Every aside carries its own number, for the modes with no list")
+    func asidesCarryTheirNumber() {
+        let out = html("One[^a] two[^b].\n\n[^a]: First.\n[^b]: Second.\n")
+        #expect(out.contains("data-footnote=\"a\" data-footnote-number=\"1\""))
+        #expect(out.contains("data-footnote=\"b\" data-footnote-number=\"2\""))
+        // The number is the note's, by first reference — not the order the
+        // definitions happen to be written in (§3.3).
+        let reversed = html("One[^b] two[^a].\n\n[^a]: First.\n[^b]: Second.\n")
+        #expect(reversed.contains("data-footnote=\"b\" data-footnote-number=\"1\""))
+        #expect(reversed.contains("data-footnote=\"a\" data-footnote-number=\"2\""))
+    }
+
     @Test("A multi-paragraph footnote body keeps both paragraphs, rebased")
     func multiParagraphFootnote() {
         let result = MarkdownPipeline.render(
@@ -437,6 +469,26 @@ struct PipelineTests {
         #expect(html("![](<my pic.png>)\n").contains("src=\"mdviewer://doc/my%20pic.png\""))
     }
 
+    /// SPEC 4.1/4.4: §3.3 preserves a document's raw HTML, and the CSP has no
+    /// say over a meta refresh — it navigates with no script and no click
+    /// behind it, which is one `NSWorkspace.open` away from a markdown file
+    /// opening any URL in the user's browser.
+    @Test("A meta refresh never reaches the page")
+    func metaRefreshIsDropped() {
+        let block = html("<meta http-equiv=\"refresh\" content=\"0; url=https://example.com/pwned\">\n")
+        #expect(!block.lowercased().contains("http-equiv"))
+        #expect(!block.contains("example.com"))
+
+        let inline = html("Text with <meta http-equiv=REFRESH content='0;url=https://evil.test/'> in it.\n")
+        #expect(!inline.lowercased().contains("http-equiv"))
+        #expect(!inline.contains("evil.test"))
+        #expect(inline.contains("Text with"), "only the tag goes")
+
+        // Every other raw tag is still the author's to write (§3.3).
+        #expect(html("<meta charset=\"utf-8\">\n").contains("<meta charset=\"utf-8\">"))
+        #expect(html("Text <metadata x> here.\n").contains("<metadata x>"))
+    }
+
     /// SPEC 4.2: identity is the content hash, never the line — otherwise
     /// pressing Return re-keys every block below the caret.
     @Test("Inserting a line at the top changes no block's key")
@@ -460,6 +512,36 @@ struct RenderSchedulingTests {
             try? await Task.sleep(for: .milliseconds(5))
         }
         return false
+    }
+
+    /// SPEC 3.4: a recognised `title` key sets the tab label. The preprocessor
+    /// has always parsed it and `RenderResult` has always carried it; nothing
+    /// read it, so a document that named itself was still shown as its filename.
+    @Test("Front matter's title names the tab, and the filename stays for the tooltip")
+    func frontMatterTitleNamesTheTab() async {
+        let tab = TabModel(document: Document(
+            file: TextFile(text: "---\ntitle: Field Notes\n---\n\n# Body\n"),
+            url: URL(fileURLWithPath: "/tmp/notes.md")
+        ))
+        #expect(tab.title == "notes.md", "before the first render there is nothing else to go on")
+
+        tab.scheduleRender(debounce: .zero)
+        #expect(await waitForRender(tab, containing: "Body"))
+
+        #expect(tab.title == "Field Notes")
+        #expect(tab.fileName == "notes.md")
+    }
+
+    @Test("A document with no usable title keeps its filename")
+    func noTitleKeepsTheFilename() async {
+        for source in ["# Body\n", "---\ntitle:\n---\n\n# Body\n", "---\nauthor: C\n---\n\n# Body\n"] {
+            let tab = TabModel(document: Document(
+                file: TextFile(text: source), url: URL(fileURLWithPath: "/tmp/notes.md")
+            ))
+            tab.scheduleRender(debounce: .zero)
+            #expect(await waitForRender(tab, containing: "Body"))
+            #expect(tab.title == "notes.md", "\(source) is not a title")
+        }
     }
 
     /// SPEC 3.6: a slow render of an older revision must not land after a fast

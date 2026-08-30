@@ -46,6 +46,13 @@ public final class Document {
 
     @ObservationIgnored private var editObserver: StorageEditObserver?
 
+    /// What the file on disk holds, as a length and a hash. `isDirty` is
+    /// "differs from what was saved", not "has ever been edited": undo takes a
+    /// buffer back to the bytes on disk, and the tab's dot and ⌘W's prompt have
+    /// to go back with it (§9.3).
+    @ObservationIgnored private var savedLength = 0
+    @ObservationIgnored private var savedHash: UInt64 = 0
+
     public init(id: UUID = UUID(), file: TextFile = TextFile(text: ""), url: URL? = nil) {
         self.id = id
         self.url = url
@@ -54,6 +61,7 @@ public final class Document {
         self.bom = file.bom
         storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: file.text)
         contentStorage.textStorage = storage
+        recordSavedState()
         // Attached after the initial fill so loading a file is not an edit.
         editObserver = StorageEditObserver(document: self, storage: storage)
     }
@@ -85,7 +93,30 @@ public final class Document {
 
     fileprivate func storageDidEdit() {
         revision &+= 1
-        isDirty = true
+        isDirty = !matchesSavedState
+    }
+
+    private func recordSavedState() {
+        savedLength = storage.length
+        savedHash = Document.fingerprint(text)
+    }
+
+    /// The length is compared first: an ordinary keystroke changes it, so the
+    /// hash is only ever computed for a buffer that could actually be back to
+    /// where it started (§12).
+    private var matchesSavedState: Bool {
+        storage.length == savedLength && Document.fingerprint(text) == savedHash
+    }
+
+    /// FNV-1a, so the whole buffer is not kept in memory a second time just to
+    /// compare against it.
+    private nonisolated static func fingerprint(_ text: String) -> UInt64 {
+        var value: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 {
+            value ^= UInt64(byte)
+            value &*= 0x0000_0100_0000_01B3
+        }
+        return value
     }
 
     /// Wholesale buffer replacement — used by an external reload (§9.3).
@@ -99,6 +130,9 @@ public final class Document {
         )
         storage.endEditing()
         isDirty = markingDirty
+        // A silent reload makes the buffer the file again; a dirty one leaves
+        // the file's own state unknown, so the old baseline is kept.
+        if !markingDirty { recordSavedState() }
     }
 
     /// Writes atomically, reproducing the recorded encoding, BOM and line
@@ -117,6 +151,7 @@ public final class Document {
         )
         try file.encoded().write(to: target, options: .atomic)
         url = target
+        recordSavedState()
         isDirty = false
     }
 

@@ -31,7 +31,11 @@ public indirect enum Block: Sendable, Equatable {
     case blockQuote(blocks: [Block], lines: LineSpan)
     case callout(kind: CalloutKind, title: [Inline]?, collapsed: Bool?, blocks: [Block], lines: LineSpan)
     case mathDisplay(tex: String, lines: LineSpan)
-    case footnoteDefinition(id: String, blocks: [Block], lines: LineSpan)
+    /// `number` is the note's own, by order of first reference (§3.3). Only
+    /// `endOfDocument` gets its numbering from the `<ol>` it builds; the other
+    /// two modes have to carry it on the aside, or nothing ties a note body to
+    /// the superscript citing it (§3.5).
+    case footnoteDefinition(id: String, number: Int, blocks: [Block], lines: LineSpan)
     case thematicBreak(lines: LineSpan)
     case htmlBlock(String, lines: LineSpan)
 
@@ -40,7 +44,7 @@ public indirect enum Block: Sendable, Equatable {
         case .heading(_, _, let s), .paragraph(_, let s), .codeBlock(_, _, let s),
              .list(_, _, _, _, let s), .table(_, _, _, let s), .blockQuote(_, let s),
              .callout(_, _, _, _, let s), .mathDisplay(_, let s),
-             .footnoteDefinition(_, _, let s), .thematicBreak(let s), .htmlBlock(_, let s):
+             .footnoteDefinition(_, _, _, let s), .thematicBreak(let s), .htmlBlock(_, let s):
             s
         }
     }
@@ -93,6 +97,15 @@ public struct RenderResult: Sendable {
     public let tree: [Block]
     public let frontMatter: [(key: String, value: String)]
     public let warnings: [String]
+
+    /// §3.4: a recognised `title` key names the tab, the exported `<title>` and
+    /// the print header. No other key carries meaning in v1, and a key with no
+    /// value is no title at all.
+    public var title: String? {
+        let value = frontMatter.first { $0.key.lowercased() == "title" }?.value
+        let trimmed = value?.trimmingCharacters(in: .whitespaces) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     public init(
         html: String,

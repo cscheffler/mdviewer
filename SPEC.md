@@ -367,7 +367,9 @@ A recursive walker emitting an HTML string.
   `data-src-end` are therefore the *referring* block's, so the document's
   attribute sequence never goes backwards either, and the definition's real
   line is carried separately as `data-footnote-line` for §7.2's reverse mapping
-  and the export. Footnote-body blocks keep their rebased lines (§3.3).
+  and the export; §4.2's morph shifts it along with `data-src-line` when a
+  surviving aside moves. The aside also carries `data-footnote-number` (§3.5).
+  Footnote-body blocks keep their rebased lines (§3.3).
 - Code blocks emit `<pre><code class="language-x">` for highlight.js.
 - Maths emits `<span class="math-inline">` / `<div class="math-display">`
   holding the raw TeX; KaTeX renders it in the web view.
@@ -383,8 +385,15 @@ A recursive walker emitting an HTML string.
 - **Front matter** renders per the `frontMatterDisplay` setting (§8.3):
   `hidden` (default), or `metadata` — a definition list in a
   `<header class="front-matter">` above the first block. A recognised `title`
-  key sets the tab label, the exported `<title>` and the print header. No other
-  key carries meaning in v1.
+  key sets the tab label, the exported `<title>` and the print header, and the
+  filename moves to the tab's tooltip — which is then the only place left that
+  says which file the tab holds. The title arrives with the render, so a tab
+  that has not been shown yet still reads as its filename. No other key carries
+  meaning in v1.
+- **Raw HTML is preserved, less one element.** `<meta http-equiv="refresh">`
+  navigates with no script and no click behind it, which is one
+  `NSWorkspace.open` away from a previewed file opening a URL in the user's
+  browser (§4.4). It is dropped; everything else the author wrote survives.
 
 ### 3.5 Footnote placement
 
@@ -455,9 +464,19 @@ eagerly for a document that never had one — is enough to keep the host
 non-empty and draw a hairline under the last block of a document with no
 footnotes at all.
 
+**Only `endOfDocument` gets its numbering from the `<ol>` it builds**, so the
+other two modes carry the note's number on the aside itself, as
+`data-footnote-number`, set while lowering and surfaced by a `::before`. The
+margin clone is a copy of the aside, so it carries the number across. Without
+it a block followed by several notes gave no way at all to tell which body
+belonged to which superscript.
+
 **A note cited twice gets one anchor and one back-link per citation.** The
 first reference keeps the bare `fnref-<id>`; later ones are `fnref-<id>-2` and
-so on, and each is marked `data-footnote-ref="<id>"`. Two elements sharing one
+so on, and each is marked `data-footnote-ref="<id>"`. Those ids are
+**de-duplicated against the ones already emitted**: `fnref-a-2` is both the
+second citation of `a` and the first citation of a note named `a-2`, and one
+document may hold both — a collision takes the next free suffix. Two elements sharing one
 id is invalid HTML — it would reach §10's export — and with a single back-link
 returning from the second citation lands you at the first. `margin` mode aligns
 a note with the **first** citation, the one it was numbered by.
@@ -470,10 +489,19 @@ reaches — on a laptop a maximised window leaves the preview well under 900 px,
 which would degrade the mode permanently and make one of the three settings
 unreachable in practice. Below the threshold the mode degrades to `afterBlock`
 and the pane shows a quiet indicator saying so — otherwise the setting simply
-looks broken. The
-export (§10) renders at a stated fixed width and emits margin-positioning JS
-that re-measures on load and on resize in the reader's browser, so an exported
-document degrades responsively instead of freezing at export-time geometry.
+looks broken. The indicator explains where the notes went, so a document with
+no notes to place does not show it.
+
+**The threshold is re-tested on resize, not only on render.** Dragging the
+split or resizing the window changes the answer with no render in sight, so
+placement runs again — debounced — from §7.1's `ResizeObserver`, against the
+mode as *requested* rather than the effective one: re-running from the
+effective mode would leave a widened pane degraded for ever. Margin mode
+re-measures on the same event, since the reference a note aligns with moves
+whenever the text rewraps. The export (§10) renders at a stated fixed width and
+emits margin-positioning JS that does the same on load and on resize in the
+reader's browser, so an exported document degrades responsively instead of
+freezing at export-time geometry.
 
 ### 3.6 Concurrency boundary
 
@@ -591,7 +619,19 @@ it; after applying, scroll back to it.
 A **structural change** — switching footnote placement (§3.5), toggling code
 line numbers or image captions, or changing the highlight.js theme — re-emits
 the whole body and accepts the loss, since these are deliberate user actions
-rather than keystrokes. §12 budgets them separately.
+rather than keystrokes. §12 budgets them separately. **Save As is one of
+them**: it re-points `mdviewer://doc/…` at a new directory, and the morph reuses
+the very nodes holding the images that failed against the old one, so nothing
+short of reloading the page fetches them again (§4.1).
+
+**Everything the app believes about the DOM is dropped when a load starts.**
+A tab switch is a load, and two switches a few milliseconds apart leave two of
+them in flight: the superseded load's `didFinish` arrives against a page the
+next one is about to discard. Recording what had been applied to it left the
+arriving page looking up to date, and the pane stayed blank for the rest of the
+session. So the record of applied keys is cleared on
+`didStartProvisionalNavigation`, a `didFinish` for a superseded navigation is
+ignored, and the one that is not re-sends the document in full.
 
 ### 4.3 Settings as CSS, and the settings that are not
 
@@ -621,7 +661,13 @@ A `WKNavigationDelegate` therefore allows **only the shell document itself and
 in-page fragments of it**. `mdviewer://` is not blanket-allowed: §3.4 rewrites
 a relative link to `mdviewer://doc/…`, and letting that navigate would throw
 the rendered document away just as surely as an external one. Everything else
-is cancelled and routed:
+is cancelled, and only a link the reader actually **clicked**
+(`navigationType == .linkActivated`) is then routed anywhere. A document is
+untrusted input and the CSP has no say over `<meta http-equiv="refresh">`,
+which navigates with no script and no click and arrives as `.other`: without
+that check, previewing a file was enough to open any URL in the user's browser.
+§3.4 also drops meta-refresh elements from the raw HTML it preserves, so the
+navigation is never attempted at all. What survives the check is routed:
 
 | Target | Behaviour |
 |---|---|
@@ -663,8 +709,11 @@ no redraw hook in the path, and being attribute-only edits they neither bump
 `revision` nor dirty the document. §5.1's tokenizer layers its per-construct
 attributes over these, so it never has to name a colour for "no token here".
 
-**Find is enabled** (`usesFindBar = true`), which brings ⌘F, ⌘G and ⌘E for
-free. This is navigation, not formatting — the brief excluded formatting
+**Find is enabled** (`usesFindBar = true`) — but that only puts the bar in the
+scroll view. SwiftUI contributes no Find menu, so the app supplies its own
+⌘F / ⌘G / ⌘⇧G / ⌘E, each sending `performTextFinderAction:` down the responder
+chain with the action in the sender's tag; without them nothing could open the
+bar at all. This is navigation, not formatting — the brief excluded formatting
 toolbars and insert-widgets — and a tool targeting 10,000-line documents needs
 some way to move around one. ⌘F in the preview routes to
 `WKWebView.find(_:configuration:)`. A heading outline is out of scope for v1.
@@ -958,7 +1007,11 @@ The map is not built once "after each render" — several things move content
 Map maintenance is therefore **event-driven, not render-driven**: it is patched
 after each keyed morph (§4.2, changed range only), and rebuilt on KaTeX and
 highlight completion, on `ResizeObserver` of the content element, on image and
-font load, and after applying CSS variables. A rebuild is cheap — one pass over
+font load, and after applying CSS variables. **One observer serves both this
+and §3.5's placement threshold** — it watches the root element as well as the
+content element, because the threshold measures the pane while `#content` stops
+growing at `--measure` — and its callback is debounced, since a live drag
+delivers a notification per frame. A rebuild is cheap — one pass over
 block elements — so the correctness cost of rebuilding too often is far below
 the cost of scrolling against a stale map.
 
@@ -1253,14 +1306,20 @@ path no longer exists and which hold no overrides.
 
 **Tabs.** Custom strip: drag to reorder, close button, dirty dot, ⌘1–9 to
 select, ⌘W to close, ⌘⇧[ / ⌘⇧] to cycle, overflow menu when crowded. Order
-and selection persist across launches.
+and selection persist across launches. **Selecting a tab scrolls it into
+view**, wherever the selection came from — with the strip full, cycling moved
+the document with no visible selected tab at all.
 
 Choosing an in-app tab bar over `NSDocument` means autosave, Versions and
 external-change detection are ours to implement. §9.3 is that work; it is not
 optional polish. Recent Documents is the one exception — see §9.5.
 
 **Saving.** ⌘S writes; nothing else touches the file. A dot marks unsaved
-changes; closing a dirty tab prompts. The write reproduces the document's
+changes; closing a dirty tab prompts. **The dot means "differs from the file",
+not "has been edited"**: it is a comparison against the state last read or
+written — a length and a hash — so undoing every change clears it, and ⌘W stops
+warning about changes that no longer exist. The length is compared first, so an
+ordinary keystroke, which changes it, never hashes the buffer. The write reproduces the document's
 recorded encoding, BOM and line-ending style (§3.1), so saving a CRLF file does
 not rewrite every line of it.
 
@@ -1473,6 +1532,12 @@ print stylesheet.
 - Exports embed both palettes under `prefers-color-scheme` unless the theme is
   forced.
 - Respect Reduce Motion (no smooth-scroll animation) and Increase Contrast.
+- **Nothing in the preview scrolls the document sideways.** `pre`, `table` and
+  display maths each scroll in their own box; prose breaks instead, since one
+  150-character URL is otherwise enough to push every other block off screen.
+  Inline maths is joined to the punctuation after it — KaTeX lays its output
+  out as inline-blocks, and a break is allowed after one whatever follows, so a
+  sentence ending in maths could wrap its full stop onto a line of its own.
 - The editor is a standard `NSTextView`, so VoiceOver, Services, dictation and
   the Emoji picker work without special handling.
 - Full keyboard operation: pane focus cycling, view-mode switching, tab

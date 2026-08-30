@@ -113,7 +113,8 @@ public enum MarkdownPipeline {
                 // foot of the file made the anchor array run backwards. The
                 // definition's real line survives on `data-footnote-line`.
                 let aside = Block.footnoteDefinition(
-                    id: reference.id, blocks: body, lines: reference.lines
+                    id: reference.id, number: numbers[reference.id] ?? 0,
+                    blocks: body, lines: reference.lines
                 )
                 asides[reference.top, default: []].append((reference.path[...], aside))
             }
@@ -166,7 +167,7 @@ public enum MarkdownPipeline {
             // here.
             note(head.flatMap { $0 }, lines: lines)
             for row in rows { note(row.flatMap { $0 }, lines: lines) }
-        case .blockQuote(let blocks, _), .footnoteDefinition(_, let blocks, _):
+        case .blockQuote(let blocks, _), .footnoteDefinition(_, _, let blocks, _):
             descend(blocks)
         case .callout(_, let title, _, let blocks, let lines):
             if let title { note(title, lines: lines) }
@@ -217,9 +218,10 @@ public enum MarkdownPipeline {
             return (.callout(kind: kind, title: title, collapsed: collapsed,
                              blocks: rebuilt + trailing + unclaimed, lines: lines), [])
 
-        case .footnoteDefinition(let id, let blocks, let lines):
+        case .footnoteDefinition(let id, let number, let blocks, let lines):
             let (rebuilt, trailing) = injectChildren(blocks, descending)
-            return (.footnoteDefinition(id: id, blocks: rebuilt + trailing, lines: lines), unclaimed)
+            return (.footnoteDefinition(id: id, number: number,
+                                        blocks: rebuilt + trailing, lines: lines), unclaimed)
 
         case .list(let ordered, let start, let tight, let items, let lines):
             var listItems = items
