@@ -17,7 +17,7 @@ export APP_NAME BUNDLE_ID VERSION BUILD_NUMBER CONFIG
 APP := build/$(APP_NAME).app
 
 .DEFAULT_GOAL := help
-.PHONY: help build bundle run test icon clean release install dmg shot
+.PHONY: help build bundle run test check icon clean release install dmg shot
 
 help: ## Show this help
 	@grep -hE '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | sort | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-9s\033[0m %s\n", $$1, $$2}'
@@ -55,6 +55,13 @@ install: release ## Copy the release build into /Applications
 dmg: release ## Package the release build as a distributable .dmg
 	@rm -f "build/$(APP_NAME)-$(VERSION).dmg"
 	hdiutil create -volname "$(APP_NAME)" -srcfolder "$(APP)" -ov -format UDZO "build/$(APP_NAME)-$(VERSION).dmg"
+
+check: ## Clean rebuild + tests — the only build that shows every warning
+	@echo "Rebuilding from scratch: an incremental build recompiles nothing, so"
+	@echo "warnings in untouched files stay hidden and 'build is clean' misleads."
+	rm -rf .build
+	swift build
+	swift test
 
 clean: ## Remove all build products
 	@rm -rf .build build

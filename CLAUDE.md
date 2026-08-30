@@ -78,6 +78,10 @@ you are adding or changing a `Scene`.
 
 ## Verifying a change
 
+0. `make check` before believing a build is clean, and before any review.
+   `make build` recompiles only what changed, so warnings in files you did not
+   touch never reappear — two Swift 6 actor-isolation warnings survived three
+   milestones and two review rounds that way. This wipes `.build` first.
 1. `make test` for anything with logic in `AppCore`.
 2. `make run` for anything visual, and confirm the window behaves.
 3. `make shot` then read `build/screenshot.png` to actually see the UI.
