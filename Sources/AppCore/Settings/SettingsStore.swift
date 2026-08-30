@@ -23,19 +23,72 @@ public final class SettingsStore {
     /// Which scope the window is editing. §8.2: opens on Global defaults.
     public var scope: SettingScope = .global
 
-    private let defaults: UserDefaults
-    private static let storageKey = "settings.globals"
+    private let storage: GlobalsStorage
 
-    /// M5 keeps globals in `UserDefaults`; M6 moves them to the JSON store in
-    /// §9 alongside the per-file records, which need a real file to live in.
-    public init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        if let data = defaults.data(forKey: Self.storageKey),
-           let stored = try? JSONDecoder().decode([String: SettingValue].self, from: data) {
-            // Drop keys the catalogue no longer defines, so a renamed setting
-            // cannot linger as an unreachable value.
-            globals = stored.filter { SettingsCatalogue.byKey[$0.key] != nil }
+    /// §9.1's records, once `Persistence` has attached them. A document's
+    /// overrides live on its record; the tab holds a live copy so an untitled
+    /// document — which has no record until first save (§9.6) — still works.
+    @ObservationIgnored public weak var records: DocumentRecords?
+
+    /// Where the global defaults live. `settings.json` in the real app; a
+    /// `UserDefaults` suite or nothing at all in a test.
+    ///
+    /// Not `Sendable`: `UserDefaults` is not, and this is only ever touched
+    /// from the main actor, which `SettingsStore` is isolated to.
+    public struct GlobalsStorage {
+        public var load: () -> [String: SettingValue]
+        public var save: ([String: SettingValue]) -> Void
+
+        public init(
+            load: @escaping () -> [String: SettingValue],
+            save: @escaping ([String: SettingValue]) -> Void
+        ) {
+            self.load = load
+            self.save = save
         }
+
+        /// A store with nothing behind it, for a test that has no interest
+        /// in what reaches disk.
+        public static var memory: GlobalsStorage {
+            GlobalsStorage(load: { [:] }, save: { _ in })
+        }
+
+        /// §9: `settings.json`, written atomically like every other store file.
+        public static func file(_ store: AppStore) -> GlobalsStorage {
+            GlobalsStorage(
+                load: { store.read([String: SettingValue].self, from: store.settingsFile) ?? [:] },
+                save: { try? store.write($0, to: store.settingsFile) }
+            )
+        }
+
+        static func userDefaults(_ defaults: UserDefaults) -> GlobalsStorage {
+            let key = "settings.globals"
+            return GlobalsStorage(
+                load: {
+                    guard let data = defaults.data(forKey: key) else { return [:] }
+                    return (try? JSONDecoder().decode([String: SettingValue].self, from: data)) ?? [:]
+                },
+                save: { values in
+                    guard let data = try? JSONEncoder().encode(values) else { return }
+                    defaults.set(data, forKey: key)
+                }
+            )
+        }
+    }
+
+    public init(storage: GlobalsStorage = .memory) {
+        self.storage = storage
+        // Drop keys the catalogue no longer defines, so a renamed setting
+        // cannot linger as an unreachable value.
+        globals = storage.load().filter { SettingsCatalogue.byKey[$0.key] != nil }
+    }
+
+    public convenience init(defaults: UserDefaults) {
+        self.init(storage: .userDefaults(defaults))
+    }
+
+    public convenience init(store: AppStore) {
+        self.init(storage: .file(store))
     }
 
     // MARK: - Reading
@@ -89,6 +142,7 @@ public final class SettingsStore {
         case .document:
             guard let tab, isOverridable(key) else { return }
             tab.settingOverrides[key] = value
+            persistOverrides(for: tab)
         }
     }
 
@@ -96,6 +150,7 @@ public final class SettingsStore {
     /// the row inherits again, rather than writing the global's current value.
     public func revert(_ key: String, for tab: TabModel?) {
         tab?.settingOverrides.removeValue(forKey: key)
+        persistOverrides(for: tab)
     }
 
     public func resetGlobal(_ key: String) {
@@ -106,6 +161,7 @@ public final class SettingsStore {
     /// §8.2's "Reset document to global".
     public func resetDocument(_ tab: TabModel?) {
         tab?.settingOverrides.removeAll()
+        persistOverrides(for: tab)
     }
 
     /// §8.2's "Save document settings as global defaults". Promotes only the
@@ -117,6 +173,7 @@ public final class SettingsStore {
             globals[key] = value
         }
         tab.settingOverrides.removeAll()
+        persistOverrides(for: tab)
         persist()
     }
 
@@ -126,8 +183,14 @@ public final class SettingsStore {
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(globals) else { return }
-        defaults.set(data, forKey: Self.storageKey)
+        storage.save(globals)
+    }
+
+    /// A document's overrides belong to its §9.1 record. Called after every
+    /// document-scope change, so closing the tab cannot lose one.
+    private func persistOverrides(for tab: TabModel?) {
+        guard let tab, let id = tab.recordID else { return }
+        records?.setOverrides(tab.settingOverrides, for: id)
     }
 
     // MARK: - Convenience for call sites that want a typed value

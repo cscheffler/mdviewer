@@ -56,6 +56,9 @@ public final class Workspace {
     /// (§9.5). Mirrored here so the menu and the empty state observe it.
     public private(set) var recentDocuments: [URL] = []
 
+    /// §9. Optional so a model-level test can run with no filesystem behind it.
+    @ObservationIgnored public weak var persistence: Persistence?
+
     public init() {
         recentDocuments = NSDocumentController.shared.recentDocumentURLs
     }
@@ -88,6 +91,7 @@ public final class Workspace {
             let tab = TabModel(document: try Document.open(url))
             insert(tab, at: index, activate: true)
             noteRecent(url)
+            persistence?.didOpen(tab)
             return tab
         } catch {
             alert = .message(error.localizedDescription)
@@ -141,6 +145,42 @@ public final class Workspace {
         return "Untitled \(n)"
     }
 
+    /// §9.3's restore, which must not go through `open`: a draft's buffer is
+    /// the authority over what is on disk, and re-reading the file would
+    /// discard exactly the unsaved work the draft exists to preserve.
+    func restoreTab(entry: SessionTab?, draft: Draft?) -> TabModel? {
+        let url = entry?.url ?? draft?.url
+        if let url, let existing = existingTab(for: url) { return existing }
+
+        let document: Document
+        if let url {
+            // A file that has gone missing since the session was written is not
+            // an error worth an alert at launch; it simply does not come back.
+            guard let file = try? TextFile.read(contentsOf: url) else { return nil }
+            document = Document(file: file, url: url)
+            if let draft, draft.text != file.text {
+                // Unsaved work outlives the file it came from: restored dirty,
+                // which is what makes the tab's dot and ⌘W's prompt correct.
+                document.replaceText(draft.text, markingDirty: true)
+            }
+        } else {
+            document = Document()
+            document.untitledName = entry?.untitledName ?? draft?.untitledName
+                ?? nextUntitledName()
+            if let draft, !draft.text.isEmpty {
+                document.replaceText(draft.text, markingDirty: true)
+            }
+        }
+
+        let tab = TabModel(document: document, id: entry?.id ?? draft?.tabID ?? UUID())
+        tab.syncLine = entry?.syncLine ?? 1
+        let location = min(max(entry?.selectedLocation ?? 0, 0), document.storage.length)
+        tab.selectedRange = NSRange(location: location, length: 0)
+        insert(tab, at: nil, activate: tabs.isEmpty)
+        if let url { noteRecent(url) }
+        return tab
+    }
+
     private func insert(_ tab: TabModel, at index: Int?, activate: Bool) {
         tabs.insert(tab, at: min(max(index ?? tabs.count, 0), tabs.count))
         if activate { activeTabID = tab.id }
@@ -158,6 +198,7 @@ public final class Workspace {
     func removeDiscardingChanges(_ tab: TabModel) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         tabs.remove(at: index)
+        persistence?.didClose(tab)
         guard activeTabID == tab.id else { return }
         activeTabID = tabs.isEmpty ? nil : tabs[min(index, tabs.count - 1)].id
     }
@@ -189,6 +230,7 @@ public final class Workspace {
         do {
             try tab.document.save(to: destination)
             if let url = tab.document.url { noteRecent(url) }
+            persistence?.didSave(tab)
             return true
         } catch TextFileError.notEncodable(let encoding) {
             alert = .encodingCannotRepresent(tab, destination, encoding)

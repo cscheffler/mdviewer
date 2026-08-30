@@ -18,6 +18,10 @@ struct Lowering {
     /// Added to every emitted line, so a footnote body parsed as its own
     /// sub-document reports the lines it occupies in the real file (§3.3).
     private let lineOffset: Int
+    /// §9.4: whether a `[[Target]]` names a file that exists. Carried as a
+    /// closure because lowering runs off the main actor (§3.6) and must not
+    /// reach back into the vault index itself.
+    private let wiki: WikiResolver
 
     private var spanIndex = 0
     private(set) var footnoteNumbers: [String: Int] = [:]
@@ -32,7 +36,8 @@ struct Lowering {
         definitions: [FootnoteDefinition]? = nil,
         lineOffset: Int = 0,
         footnoteNumbers: [String: Int] = [:],
-        footnoteOccurrences: [String: Int] = [:]
+        footnoteOccurrences: [String: Int] = [:],
+        wiki: WikiResolver = .none
     ) {
         // A span with an empty interior leaves no filler run to pair with.
         self.spans = preprocessed.inlineSpans.filter { !$0.interior.isEmpty }
@@ -44,6 +49,7 @@ struct Lowering {
         self.lineOffset = lineOffset
         self.footnoteNumbers = footnoteNumbers
         self.footnoteOccurrences = footnoteOccurrences
+        self.wiki = wiki
     }
 
     mutating func lower(_ document: Markdown.Document) -> [Block] {
@@ -323,7 +329,8 @@ struct Lowering {
         case .mathInline, .mathDisplay:
             return .mathInline(tex: span.payload)
         case .wikiLink:
-            return .wikiLink(target: span.payload, label: span.label, resolved: false)
+            return .wikiLink(target: span.payload, label: span.label,
+                             resolved: wiki.exists(span.payload))
         case .footnoteReference:
             let id = span.payload
             guard definitions.contains(where: { $0.id == id }) else {

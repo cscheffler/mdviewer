@@ -7,7 +7,10 @@ import Observation
 @MainActor
 @Observable
 public final class TabModel: Identifiable {
-    public let id = UUID()
+    /// Assigned rather than generated when a tab is restored: the draft
+    /// journal is keyed by this, so a restored tab must keep the id whose
+    /// draft it just adopted (§9.3).
+    public let id: UUID
     public let document: Document
 
     public var selectedRange = NSRange(location: 0, length: 0)
@@ -23,6 +26,10 @@ public final class TabModel: Identifiable {
     /// §8.3's structural settings, resolved for this document. Changing one
     /// cannot be a restyle — the markup itself differs — so it re-renders and
     /// lets §4.2's morph patch in just the nodes that changed.
+    /// §9.4, resolved for this document's directory. Re-rendering on a change
+    /// is the vault index's job — it fires when the tree changes.
+    @ObservationIgnored public var wikiResolver: WikiResolver = .none
+
     public var renderOptions = RenderOptions() {
         didSet {
             guard renderOptions != oldValue else { return }
@@ -30,13 +37,28 @@ public final class TabModel: Identifiable {
         }
     }
 
+    /// The §9.1 record backing this tab, once it has one. An untitled document
+    /// has none until first save (§9.6), and holds its overrides in memory.
+    public var recordID: UUID?
+
+    /// §9.3: the buffer is intact but has no backing file. The tab keeps its
+    /// content and its dirty state; ⌘S opens Save As rather than silently
+    /// recreating the file.
+    public var isDetached = false
+
+    /// §9.3's non-blocking banner: the file changed underneath a dirty buffer,
+    /// so the reader chooses. A clean buffer reloads silently and never sets
+    /// this.
+    public var externalChange: ExternalChange?
+
     /// This document's setting overrides (§8.1) — sparse, holding only the
     /// keys it actually overrides so that unoverridden ones keep tracking the
     /// global defaults. M6 persists these against path plus fingerprint.
     public var settingOverrides: [String: SettingValue] = [:]
 
-    public init(document: Document) {
+    public init(document: Document, id: UUID = UUID()) {
         self.document = document
+        self.id = id
     }
 
     // MARK: - Scroll synchronisation (§7)
@@ -85,6 +107,7 @@ public final class TabModel: Identifiable {
         let generation = renderGeneration
         let source = document.text
         let options = renderOptions
+        let wiki = wikiResolver
         let delay = renderDelay
 
         renderTask = Task { [weak self] in
@@ -95,7 +118,7 @@ public final class TabModel: Identifiable {
             // The AST is built, used and discarded inside this call; only the
             // Sendable RenderResult crosses back (§3.6).
             let result = await Task.detached(priority: .userInitiated) {
-                MarkdownPipeline.render(source, options: options)
+                MarkdownPipeline.render(source, options: options, wiki: wiki)
             }.value
             await delay(generation)
 
@@ -113,4 +136,13 @@ public final class TabModel: Identifiable {
     /// What the tab is showing, whatever it calls itself.
     public var fileName: String { document.displayName }
     public var isDirty: Bool { document.isDirty }
+}
+
+/// §9.3: what the banner over a dirty tab is offering.
+public struct ExternalChange: Equatable, Sendable {
+    public var detectedAt: Date
+
+    public init(detectedAt: Date = Date()) {
+        self.detectedAt = detectedAt
+    }
 }

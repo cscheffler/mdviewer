@@ -8,7 +8,9 @@ import Markdown
 /// node may cross an actor boundary (§3.6). Only `RenderResult` comes back.
 public enum MarkdownPipeline {
     public nonisolated static func render(
-        _ source: String, options: RenderOptions = RenderOptions()
+        _ source: String,
+        options: RenderOptions = RenderOptions(),
+        wiki: WikiResolver = .none
     ) -> RenderResult {
         let pre = Preprocessor.run(source)
 
@@ -18,11 +20,12 @@ public enum MarkdownPipeline {
         // export, and making §6's whole flow invisible (§3.2).
         let document = Markdown.Document(parsing: pre.text, options: .disableSmartOpts)
 
-        var lowering = Lowering(pre)
+        var lowering = Lowering(pre, wiki: wiki)
         var blocks = lowering.lower(document)
         var warnings = lowering.warnings
 
-        blocks = withFootnotes(blocks, lowering: lowering, pre: pre, warnings: &warnings)
+        blocks = withFootnotes(blocks, wiki: wiki, lowering: lowering, pre: pre,
+                               warnings: &warnings)
 
         let renderer = HTMLRenderer(options: options)
         var rendered = renderer.render(blocks)
@@ -91,6 +94,7 @@ public enum MarkdownPipeline {
     /// placement modes hoist from.
     private nonisolated static func withFootnotes(
         _ blocks: [Block],
+        wiki: WikiResolver,
         lowering: Lowering,
         pre: PreprocessResult,
         warnings: inout [String]
@@ -116,7 +120,8 @@ public enum MarkdownPipeline {
                     definitions: pre.footnoteDefinitions,
                     lineOffset: definition.originLine - 1,
                     footnoteNumbers: numbers,
-                    footnoteOccurrences: occurrences
+                    footnoteOccurrences: occurrences,
+                    wiki: wiki
                 )
                 bodies[definition.id] = subLowering.lower(subDocument)
                 numbers = subLowering.footnoteNumbers

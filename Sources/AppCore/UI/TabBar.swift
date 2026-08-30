@@ -72,7 +72,10 @@ private struct TabChip: View {
             .frame(width: 12)
             .help("Close Tab (⌘W)")
 
+            // §9.3: a detached tab's title is struck through — the buffer is
+            // intact, but nothing on disk is behind it any more.
             Text(tab.title)
+                .strikethrough(tab.isDetached)
                 .font(.system(size: 12))
                 .lineLimit(1)
                 .foregroundStyle(isActive ? .primary : .secondary)

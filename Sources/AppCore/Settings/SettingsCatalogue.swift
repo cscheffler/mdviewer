@@ -341,10 +341,8 @@ public enum SettingsCatalogue {
         .init("app.debounce", .application, "Preview Debounce", .number(120), .local,
               range: 0...600, note: "Milliseconds (§4.2)."),
         .init("app.vaultRoot", .application, "Vault Root", .text(""), .local,
-              note: "Wiki-links resolve beneath this (§9.4).",
-              unavailable: "The vault index ships with M6."),
-        .init("app.restoreTabs", .application, "Restore Tabs on Launch", .flag(true), .local,
-              unavailable: "Session restore ships with M6."),
+              note: "Wiki-links resolve beneath this (§9.4)."),
+        .init("app.restoreTabs", .application, "Restore Tabs on Launch", .flag(true), .local),
         .init("app.exportDirectory", .application, "Default Export Folder", .text(""), .local,
               unavailable: "Export ships with M7."),
     ]

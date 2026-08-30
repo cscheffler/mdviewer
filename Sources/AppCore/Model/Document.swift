@@ -74,6 +74,17 @@ public final class Document {
         Document(file: try TextFile.read(contentsOf: url), url: url)
     }
 
+    /// §9.3: an external reload replaces the buffer *and* the file's recorded
+    /// shape. Re-reading a file that another editor rewrote as CRLF, or with a
+    /// BOM added, must carry that forward — otherwise the next ⌘S silently
+    /// rewrites every line of it (§3.1).
+    public func adopt(_ file: TextFile) {
+        encoding = file.encoding
+        lineEndings = file.lineEndings
+        bom = file.bom
+        replaceText(file.text)      // records the saved state, so this is clean
+    }
+
     public var text: String { storage.string }
     public var isUntitled: Bool { url == nil }
 

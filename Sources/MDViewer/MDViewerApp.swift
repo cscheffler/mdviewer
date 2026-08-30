@@ -50,7 +50,6 @@ private struct RootScene: View {
                     NSApp.activate()
                     NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
                 }
-                LaunchInbox.shared.attach(workspace)
             }
     }
 }
@@ -58,11 +57,26 @@ private struct RootScene: View {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let workspace = Workspace()
-    let settings = SettingsStore()
+    let persistence = Persistence.applicationSupport()
+    lazy var settings = SettingsStore(store: persistence.store)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
+        persistence.attach(workspace: workspace, settings: settings)
+        // §9.5: incoming URLs are queued until this has run. Restoring after a
+        // Finder open would otherwise bury the opened document behind the
+        // restored tabs, or overwrite it.
+        if settings.flag("app.restoreTabs") {
+            persistence.restore(into: workspace)
+        }
+        LaunchInbox.shared.attach(workspace)
+    }
+
+    /// §9.3: a force-quit must lose nothing. Everything still sitting behind a
+    /// debounce is written here.
+    func applicationWillTerminate(_ notification: Notification) {
+        persistence.flushOnQuit()
     }
 
     /// Every entry point — Finder, Dock drop, `open -a` — arrives here (§9.5).
@@ -78,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// ⌘Q with unsaved buffers. M0 has no draft journal — that is M6 — so the
     /// documents are reviewed one by one and a cancel stops the quit (§9.3).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        persistence.flushOnQuit()
         guard workspace.tabs.contains(where: { workspace.needsSavePrompt($0) }) else {
             return .terminateNow
         }

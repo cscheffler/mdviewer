@@ -44,7 +44,11 @@ public enum DocumentActions {
     // MARK: - Saving
 
     /// ⌘S. An untitled document has nowhere to write, so it becomes Save As.
+    /// §9.3: a detached document has no backing file, so ⌘S opens Save As
+    /// rather than silently recreating the file at a path the reader may have
+    /// deliberately moved away from. §9.6 says the same of an untitled one.
     public static func save(_ tab: TabModel, in workspace: Workspace) {
+        guard !tab.isDetached else { return saveAs(tab, in: workspace) }
         Task { _ = await saving(tab, in: workspace) }
     }
 

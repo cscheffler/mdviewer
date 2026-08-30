@@ -33,6 +33,11 @@ public struct RootView: View {
         .onChange(of: settings.tabSettings(for: workspace.tabs), initial: true) { _, _ in
             settings.pushSettings(to: workspace.tabs)
         }
+        // §9.4: a new root means a new index, and every open document's
+        // wiki-links resolve against it.
+        .onChange(of: settings.string("app.vaultRoot")) { _, _ in
+            workspace.persistence?.applyVaultRoot()
+        }
         .onDrop(of: FileDrop.types, isTargeted: nil) { providers in
             FileDrop.accept(providers, in: workspace)
         }
@@ -69,8 +74,9 @@ public struct RootView: View {
 /// Rendered left, source right — as specified in the brief. §8.5's pane
 /// arrangement inverts it for the conventional layout.
 struct DocumentPane: View {
-    let tab: TabModel
+    @Environment(Workspace.self) private var workspace
     @Environment(SettingsStore.self) private var settings
+    let tab: TabModel
 
     private var swapPanes: Bool { settings.string("app.panes") == "renderedRight" }
     private var viewMode: String { settings.string("app.viewMode") }
@@ -83,21 +89,37 @@ struct DocumentPane: View {
         let revision = tab.document.revision
         let url = tab.document.url
 
-        Group {
-            switch viewMode {
-            case "sourceOnly":
-                source
-            case "renderedOnly":
-                preview(revision: revision, url: url)
-            default:
-                HSplitView {
-                    if swapPanes {
-                        source
-                        preview(revision: revision, url: url)
-                    } else {
-                        preview(revision: revision, url: url)
-                        source
-                    }
+        VStack(spacing: 0) {
+            DocumentBanner(tab: tab)
+            panes(revision: revision, url: url)
+        }
+        // §9.3: dirty buffers are journalled once typing stops. `revision` is
+        // the observable edit signal — nothing else here sees a keystroke.
+        .onChange(of: revision, initial: true) { _, _ in
+            workspace.persistence?.documentChanged(tab)
+        }
+        // §4.3: the structural settings are the only ones that re-render, and
+        // they are pushed from `RootView`, where every tab is in view.
+        .onChange(of: tab.syncLine) { _, _ in
+            workspace.persistence?.scheduleSessionSave()
+        }
+    }
+
+    @ViewBuilder
+    private func panes(revision: Int, url: URL?) -> some View {
+        switch viewMode {
+        case "sourceOnly":
+            source
+        case "renderedOnly":
+            preview(revision: revision, url: url)
+        default:
+            HSplitView {
+                if swapPanes {
+                    source
+                    preview(revision: revision, url: url)
+                } else {
+                    preview(revision: revision, url: url)
+                    source
                 }
             }
         }
