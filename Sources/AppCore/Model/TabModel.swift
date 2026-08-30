@@ -18,6 +18,17 @@ public final class TabModel: Identifiable {
         self.document = document
     }
 
+    // MARK: - Scroll synchronisation (§7)
+
+    /// Per tab, because the driver is a property of what the reader is doing in
+    /// this document, not of the app.
+    @ObservationIgnored public let sync = ScrollSynchroniser()
+
+    /// The two panes are separate representables and cannot see each other, so
+    /// each registers how it is driven and calls the other through the tab.
+    @ObservationIgnored public var movePreview: ((Double) -> Void)?
+    @ObservationIgnored public var moveEditor: ((Double) -> Void)?
+
     // MARK: - Rendering
 
     /// Stamped onto each render so a slow render of an older revision cannot

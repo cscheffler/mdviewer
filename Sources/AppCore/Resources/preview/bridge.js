@@ -444,6 +444,7 @@
   let geometryTimer = 0;
 
   function geometryChanged() {
+    invalidateAnchors();
     // A live drag delivers a notification per frame, and placement measures
     // every reference and every note (§12).
     clearTimeout(geometryTimer);
@@ -457,8 +458,101 @@
   geometry.observe(document.documentElement);
   geometry.observe(content());
 
+
+  // ── Scroll synchronisation (§7) ──────────────────────────────────────────
+  // Interpolation runs here rather than in Swift: sending a target line costs
+  // one message, while pulling the whole anchor map across would cost a round
+  // trip per frame (§7.2).
+
+  let anchorCache = null;
+
+  function anchorList() {
+    if (!anchorCache) anchorCache = anchors();
+    return anchorCache;
+  }
+
+  // Anything that moves content invalidates the map (§7.1). The events are
+  // already funnelled through the morph and the geometry observer, so
+  // invalidating there covers KaTeX, highlight.js, images, fonts and resizes.
+  function invalidateAnchors() {
+    anchorCache = null;
+  }
+
+  function offsetForLine(line, list) {
+    if (!list.length) return null;
+    const first = list[0];
+    const last = list[list.length - 1];
+    if (list.length === 1 || line <= first.line) return first.top;
+    if (line >= last.line) return last.top;
+
+    let low = 0;
+    let high = list.length - 2;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (list[mid].line <= line) low = mid; else high = mid - 1;
+    }
+    const a = list[low];
+    const b = list[low + 1];
+    const width = b.line - a.line;
+    if (width <= 0) return a.top;
+    return a.top + ((line - a.line) / width) * (b.top - a.top);
+  }
+
+  function lineAtOffset(offset, list) {
+    if (!list.length) return null;
+    const first = list[0];
+    const last = list[list.length - 1];
+    if (list.length === 1 || offset <= first.top) return first.line;
+    if (offset >= last.top) return last.line;
+
+    let low = 0;
+    let high = list.length - 2;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (list[mid].top <= offset) low = mid; else high = mid - 1;
+    }
+    const a = list[low];
+    const b = list[low + 1];
+    const height = b.top - a.top;
+    if (height <= 0) return a.line;
+    return a.line + ((offset - a.top) / height) * (b.line - a.line);
+  }
+
+  // Our own scrolls must not be reported back as user input, or the two panes
+  // drive each other and drift (§7.3). Cleared on the next frame, once the
+  // scroll event this caused has been delivered.
+  let programmatic = 0;
+
+  function scrollToLine(line) {
+    const y = offsetForLine(line, anchorList());
+    if (y === null) return;
+    programmatic += 1;
+    window.scrollTo(0, y);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => { programmatic = Math.max(0, programmatic - 1); });
+    });
+  }
+
+  window.addEventListener("scroll", () => {
+    if (programmatic > 0) return;
+    const line = lineAtOffset(window.scrollY, anchorList());
+    if (line === null) return;
+    window.webkit?.messageHandlers?.sync?.postMessage(line);
+  }, { passive: true });
+
   window.mdv = {
     anchors,
+
+    // §7: the page is driven by source line, not by pixels, so the panes stay
+    // aligned across a re-render that changes block heights.
+    scrollToLine,
+    lineAtTop: () => lineAtOffset(window.scrollY, anchorList()),
+    anchorCount: () => anchorList().length,
+    // §13 compares this implementation of §7.2 against the Swift one, so both
+    // are reachable from a test rather than only from the app.
+    anchorsForTest: () => anchorList(),
+    offsetForLineForTest: (line) => offsetForLine(line, anchorList()),
+
     apply(payload) {
       const keys = payload.keys || [];
       const lines = payload.lines || [];
@@ -467,6 +561,7 @@
       requestedMode = payload.footnoteMode || "endOfDocument";
       const anchor = topAnchor();
       const result = morph(keys, lines, html);
+      invalidateAnchors();
       typeset(result.inserted);
       // Hoisting runs *after* the morph, over the post-morph tree: the morph
       // diffs freshly emitted HTML in which asides are still inline (§3.5).

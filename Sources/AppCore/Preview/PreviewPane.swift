@@ -24,6 +24,9 @@ struct PreviewPane: NSViewRepresentable {
         // than injected — that is what lets KaTeX's stylesheet resolve its own
         // relative font URLs, and what lets §4.1's CSP arrive as a header.
         let configuration = WKWebViewConfiguration()
+        // §7.3: the page reports where the reader has scrolled to, and never
+        // reports a scroll it made itself.
+        configuration.userContentController.add(context.coordinator, name: "sync")
         let handler = PreviewSchemeHandler { Self.shell }
         handler.documentDirectory = tab.document.url?.deletingLastPathComponent()
         configuration.setURLSchemeHandler(handler, forURLScheme: PreviewSchemeHandler.scheme)
@@ -43,12 +46,26 @@ struct PreviewPane: NSViewRepresentable {
         context.coordinator.openFiles = { [workspace] urls in
             DocumentActions.open(urls, in: workspace)
         }
+        // §7: the page is moved by line, not by pixels, so the two panes stay
+        // aligned through a re-render that changes block heights.
+        tab.movePreview = { [weak webView] line in
+            webView?.evaluateJavaScript("window.mdv.scrollToLine(\(line))")
+        }
         context.coordinator.show(tab, revision: revision,
                                  footnoteMode: footnotePlacement.rawValue, in: webView)
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        func userContentController(
+            _ controller: WKUserContentController, didReceive message: WKScriptMessage
+        ) {
+            guard message.name == "sync", let line = message.body as? Double,
+                  let tab, tab.sync.shouldDrive(.preview)
+            else { return }
+            tab.moveEditor?(line)
+        }
+
         weak var webView: WKWebView?
         var schemeHandler: PreviewSchemeHandler?
         var openFiles: (([URL]) -> Void)?

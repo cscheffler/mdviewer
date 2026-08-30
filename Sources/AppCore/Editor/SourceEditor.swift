@@ -11,6 +11,7 @@ struct SourceEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let editor = Editor(document: tab.document)
         editor.textView.delegate = context.coordinator
+        context.coordinator.connectSync(editor)
         editor.textView.openFiles = { [workspace] urls in
             DocumentActions.open(urls, in: workspace)
         }
@@ -34,8 +35,43 @@ struct SourceEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var tab: TabModel
         var editor: Editor?
+        private nonisolated(unsafe) var scrollObserver: NSObjectProtocol?
 
         init(tab: TabModel) { self.tab = tab }
+
+        deinit {
+            if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+        }
+
+        /// Wires this pane into §7: it reports where it is, and accepts being
+        /// moved by the other one.
+        func connectSync(_ editor: Editor) {
+            self.editor = editor
+            let clip = editor.scrollView.contentView
+            clip.postsBoundsChangedNotifications = true
+
+            if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+            scrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let editor = self.editor else { return }
+                    self.stashViewState(from: editor)
+                    // Our own scroll, not the reader's (§7.3).
+                    guard !editor.isProgrammaticallyScrolling else { return }
+                    guard self.tab.sync.shouldDrive(.editor), let line = editor.sourceLineAtTop
+                    else { return }
+                    // The reader is driving now; stop holding a target the
+                    // preview asked for.
+                    editor.releaseHeldScroll()
+                    self.tab.movePreview?(line)
+                }
+            }
+
+            tab.moveEditor = { [weak editor] line in
+                editor?.scrollToSourceLine(line)
+            }
+        }
 
         /// Undo is the document's, not the window's (§2.4). Without this every
         /// tab shares one manager and ⌘Z in one reverts an edit in another.
@@ -121,6 +157,112 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
         let end = content.offset(from: origin, to: viewport.endLocation)
         return NSRange(location: start, length: max(0, end - start))
     }
+
+    // MARK: - Scroll position (§7.1, editor side)
+
+    /// The fractional source line at the top of the viewport.
+    ///
+    /// Fractional because §7.2 interpolates: reporting a whole line would make
+    /// the preview hold still through a long paragraph and then jump.
+    var sourceLineAtTop: Double? {
+        guard let document = boundDocument else { return nil }
+        let y = scrollView.contentView.bounds.origin.y + textView.textContainerInset.height
+        guard let fragment = layoutManager.textLayoutFragment(for: CGPoint(x: 0, y: y))
+        else { return nil }
+
+        let origin = document.contentStorage.documentRange.location
+        let offset = document.contentStorage.offset(from: origin, to: fragment.rangeInElement.location)
+        let line = document.highlighter.lineIndex(forCharacter: offset)
+        let frame = fragment.layoutFragmentFrame
+        guard frame.height > 0 else { return Double(line) }
+        let progress = min(max((y - frame.minY) / frame.height, 0), 1)
+        return Double(line) + progress
+    }
+
+    /// Scrolls so the given fractional source line sits at the top, and keeps
+    /// it there while the layout settles.
+    ///
+    /// TextKit 2 lays out lazily and reports *estimated* geometry for anything
+    /// it has not reached (§7.1). The first scroll therefore lands correctly
+    /// against the estimate and then slides as the estimate is replaced:
+    /// measured on a cold 800-line document, asking for line 120 landed exactly
+    /// on it, and 50 ms later the same offset read as line 106.
+    ///
+    /// So the target is held rather than fired once — re-asserted whenever the
+    /// text view's frame changes, which is the signal that more of the document
+    /// has been laid out — until the reader takes the wheel back.
+    func scrollToSourceLine(_ line: Double) {
+        heldSyncLine = line
+        applyScroll(to: line)
+        holdTarget()
+    }
+
+    /// Called when the reader scrolls this pane themselves: the held target is
+    /// theirs to override.
+    func releaseHeldScroll() {
+        heldSyncLine = nil
+        settleTask?.cancel()
+    }
+
+    private var heldSyncLine: Double?
+    private var isScrolling = false
+
+    private func applyScroll(to line: Double) {
+        guard !isScrolling, let document = boundDocument else { return }
+        let index = max(0, Int(line.rounded(.down)))
+        guard let offset = document.highlighter.characterOffset(ofLine: index) else { return }
+
+        let origin = document.contentStorage.documentRange.location
+        guard let location = document.contentStorage.location(origin, offsetBy: offset),
+              let end = document.contentStorage.location(location, offsetBy: 1) ?? location as NSTextLocation?,
+              let range = NSTextRange(location: location, end: end)
+        else { return }
+        layoutManager.ensureLayout(for: range)
+
+        guard let fragment = layoutManager.textLayoutFragment(for: location) else { return }
+        let frame = fragment.layoutFragmentFrame
+        let target = frame.minY + (line - Double(index)) * frame.height
+                   - textView.textContainerInset.height
+
+        // §7.3: a scroll we made must not come back as input. The bounds
+        // notification is delivered on the next run-loop turn, so the flag has
+        // to outlive this call — clearing it here left the observer treating
+        // our own scroll as the reader taking the wheel, which cancelled the
+        // settle passes and left the pane 14 lines short.
+        isScrolling = true
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: max(0, target)))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        Task { @MainActor [weak self] in self?.isScrolling = false }
+    }
+
+    /// True while a scroll this pane made is still settling.
+    var isProgrammaticallyScrolling: Bool { isScrolling }
+
+    /// Re-asserts the held target while the layout settles.
+    ///
+    /// There is no usable completion signal: the text view's frame does not
+    /// change (the total height is already estimated), and the viewport layout
+    /// controller's delegate slot belongs to the text view itself. So the
+    /// target is simply re-applied a few times over a short window, which is
+    /// what measurement showed converges — a cold scroll to line 120 read 120,
+    /// then 106 once real heights replaced the estimates, then held at 120 from
+    /// the first re-assert onward.
+    ///
+    /// Bounded and cancellable: the reader taking the wheel clears the target,
+    /// so this cannot fight them.
+    private func holdTarget() {
+        settleTask?.cancel()
+        settleTask = Task { @MainActor [weak self] in
+            for _ in 0..<6 {
+                try? await Task.sleep(for: .milliseconds(30))
+                guard !Task.isCancelled, let self, let held = self.heldSyncLine else { return }
+                guard let actual = self.sourceLineAtTop, abs(actual - held) > 0.5 else { continue }
+                self.applyScroll(to: held)
+            }
+        }
+    }
+
+    private var settleTask: Task<Void, Never>?
 
     /// Highlighting runs here rather than from a notification: this is the
     /// documented point at which attributes may be applied, and it is already

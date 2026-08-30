@@ -349,6 +349,22 @@ final class SourceHighlighter {
         }
     }
 
+    // MARK: - Line lookup for scroll sync (§7.1)
+
+    /// The line table is already maintained per edit, so §7 reads it rather
+    /// than recomputing newline positions on every scroll event.
+    var lineCount: Int { lineStarts.count }
+
+    func lineIndex(forCharacter location: Int) -> Int {
+        guard !lineStarts.isEmpty else { return 0 }
+        return lineIndex(containing: location)
+    }
+
+    func characterOffset(ofLine line: Int) -> Int? {
+        guard lineStarts.indices.contains(line) else { return nil }
+        return lineStarts[line]
+    }
+
     // MARK: - Line geometry
 
     /// The line's text, without its terminator.
