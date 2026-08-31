@@ -193,10 +193,13 @@ public struct AppCommands: Commands {
             Button("Previous Tab") { workspace.cycleTab(by: -1) }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
             Divider()
+            // Not ⌃⌘[ / ⌃⌘], which §6.5 spends on Previous/Next Suggestion.
+            // Both pairs carried the same mask, and only one of them could
+            // ever fire.
             Button("Move Tab Left") { workspace.moveActiveTab(by: -1) }
-                .keyboardShortcut("[", modifiers: [.command, .control])
+                .keyboardShortcut("[", modifiers: [.command, .control, .shift])
             Button("Move Tab Right") { workspace.moveActiveTab(by: 1) }
-                .keyboardShortcut("]", modifiers: [.command, .control])
+                .keyboardShortcut("]", modifiers: [.command, .control, .shift])
             Divider()
             ForEach(1...9, id: \.self) { n in
                 Button("Tab \(n)") { workspace.selectTab(at: n - 1) }

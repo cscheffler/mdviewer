@@ -84,6 +84,38 @@ public final class TabModel: Identifiable {
     @ObservationIgnored public var movePreview: ((ScrollTarget) -> Void)?
     @ObservationIgnored public var moveEditor: ((ScrollTarget) -> Void)?
 
+    // MARK: - Typography (§6.5)
+
+    /// What the tool would change in this document, as of the last recount.
+    /// §6.5's toolbar shows the count and uses it as the *fix all* control.
+    public private(set) var suggestions: [Substitution] = []
+
+    @ObservationIgnored private var recountTask: Task<Void, Never>?
+
+    /// Recomputes §6.5's count, debounced and off the main actor.
+    ///
+    /// It is a full lex of the document — the same one ⌃⌘T runs — so it cannot
+    /// ride the keystroke path (§12). Debounced like §4.2's render, and
+    /// cancelled by the next keystroke, so a burst of typing costs one pass.
+    public func recountSuggestions(
+        rules: TypographyRules, ignores: [IgnoredSubstitution],
+        debounce: Duration = .milliseconds(200)
+    ) {
+        recountTask?.cancel()
+        let source = document.text
+        recountTask = Task { [weak self] in
+            if debounce > .zero {
+                try? await Task.sleep(for: debounce)
+                if Task.isCancelled { return }
+            }
+            let found = await Task.detached(priority: .utility) {
+                TypographyEngine.substitutions(in: source, rules: rules, ignores: ignores)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.suggestions = found
+        }
+    }
+
     // MARK: - Rendering
 
     /// Stamped onto each render so a slow render of an older revision cannot

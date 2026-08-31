@@ -30,9 +30,18 @@ public final class TypographySession: Identifiable {
 
     /// Before and after, in enough context to judge (§6.4).
     public func preview(_ substitution: Substitution) -> (before: String, after: String) {
-        let units = Array(tab.document.text.utf16)
-        let lower = max(0, substitution.range.lowerBound - 32)
-        let upper = min(units.count, substitution.range.upperBound + 32)
+        Self.preview(substitution, in: tab.document.text)
+    }
+
+    /// The same, for §6.5's popover, which shows one occurrence with no walk
+    /// behind it.
+    public static func preview(
+        _ substitution: Substitution, in text: String, radius: Int = 32
+    ) -> (before: String, after: String) {
+        let units = Array(text.utf16)
+        let lower = max(0, substitution.range.lowerBound - radius)
+        let upper = min(units.count, substitution.range.upperBound + radius)
+        guard lower < upper else { return (substitution.original, substitution.replacement) }
         let before = String(decoding: units[lower..<upper], as: UTF16.self)
         var patched = Array(units[lower..<upper])
         let offset = substitution.range.lowerBound - lower
@@ -57,20 +66,28 @@ public final class TypographySession: Identifiable {
     }
 
     /// Everything sharing this substitution's rule *and* context type (§6.4).
+    ///
+    /// Only those. It used to end the walk outright — `index = pending.count` —
+    /// and count every *unlike* candidate still ahead of it as `skipped`, so
+    /// choosing "Apply All Like This" on the first of 40 quote suggestions
+    /// discarded every dash suggestion in the document and reported them as
+    /// "skipped as ambiguous" though they were high-confidence and nobody had
+    /// been asked. The matches are taken out of the walk and the walk carries
+    /// on at the next unlike one.
     public func applyAllLikeThis() {
         guard let current else { return }
         let rule = current.rule
         let context = current.context
-        var cursor = index
-        while cursor < pending.count {
-            if pending[cursor].rule == rule && pending[cursor].context == context {
-                applied.append(pending[cursor])
+        var remaining = Array(pending[..<index])
+        for candidate in pending[index...] {
+            if candidate.rule == rule && candidate.context == context {
+                applied.append(candidate)
+            } else {
+                remaining.append(candidate)
             }
-            cursor += 1
         }
-        // Everything from here on has been decided one way or the other.
-        skipped += pending[index...].count { $0.rule != rule || $0.context != context }
-        index = pending.count
+        // `index` is unchanged and now points at the first unlike candidate.
+        pending = remaining
     }
 
     /// §6.5's ignore: keyed by content, so it survives the edits this very walk
@@ -85,23 +102,19 @@ public final class TypographySession: Identifiable {
     }
 
     /// Writes the accepted changes as one undoable action (§6.4).
+    ///
+    /// The doc comment used to say this and the code did not do it: the write
+    /// was a whole-buffer `replaceText` with no undo registration anywhere
+    /// behind it.
     @discardableResult
     public func commit() -> String {
-        guard !applied.isEmpty else { return TypographyEngine.summary([], skipped: skipped) }
-        let text = TypographyEngine.apply(applied, to: tab.document.text)
-        tab.document.replaceText(text, markingDirty: true)
-        return TypographyEngine.summary(applied, skipped: skipped)
-    }
-}
-
-private extension Array {
-    func count(where predicate: (Element) -> Bool) -> Int {
-        reduce(into: 0) { total, element in if predicate(element) { total += 1 } }
-    }
-}
-
-private extension ArraySlice {
-    func count(_ predicate: (Element) -> Bool) -> Int {
-        reduce(into: 0) { total, element in if predicate(element) { total += 1 } }
+        // The reader chose each of these, so nothing here is "ambiguous".
+        guard !applied.isEmpty else {
+            return TypographyEngine.summary([], skipped: skipped, skip: .chosen)
+        }
+        let guarded = StructureGuard.filter(applied, in: tab.document.text)
+        TypographyActions.apply(guarded.kept, to: tab, actionName: "Fix Typography")
+        return TypographyEngine.summary(guarded.kept, skipped: skipped, skip: .chosen,
+                                        blocked: guarded.blocked.count)
     }
 }

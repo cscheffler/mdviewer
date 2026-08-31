@@ -31,14 +31,15 @@ public enum RepairLexer {
 
     /// Contexts covering the whole document, in order, with no gaps.
     public static func spans(_ text: String) -> [ContextSpan] {
+        let lines = splitLines(text)
         var spans: [ContextSpan] = []
-        var state = LineScanner.ScanState()
-        let frontMatterEnd = LineScanner.frontMatterClose(splitLines(text).map(\.text))
+        var state = ContainerState()
+        let frontMatterEnd = LineScanner.frontMatterClose(lines.map(\.text))
 
-        for (index, line) in splitLines(text).enumerated() {
+        for (index, line) in lines.enumerated() {
             let inFrontMatter = frontMatterEnd.map { index + 1 <= $0 } ?? false
-            let blockState = LineScanner.step(&state, line: line.text, insideFrontMatter: inFrontMatter)
-            spans.append(contentsOf: classify(line, state: blockState, inFrontMatter: inFrontMatter))
+            let peeled = peel(line, state: &state, inFrontMatter: inFrontMatter)
+            spans.append(contentsOf: classify(line, peeled: peeled))
         }
         return spans
     }
@@ -83,116 +84,376 @@ public enum RepairLexer {
         return lines
     }
 
+    // MARK: - Containers (§6.2)
+
+    /// One open container: a blockquote, or a list item whose content sits
+    /// `indent` columns past its own container's content column.
+    enum Container: Equatable, Sendable {
+        case quote
+        case listItem(indent: Int)
+    }
+
+    /// The container stack a line begins in, with a scanner state per level.
+    ///
+    /// The lexer used to classify a line once, from its raw text: `spans`
+    /// computed the block state from the unstripped line, `classify` ran the
+    /// whole-line predicates on the unstripped line, and the prefixes were
+    /// stripped only after both decisions were final. Two document-corrupting
+    /// bugs came straight out of that, both verified on HEAD 7b79214:
+    /// `* ---` / `+ ---` / `1. ---` became `* —` and destroyed the rule, and
+    /// `> ``` ` never opened a fence, so `> let a = b -- c` was rewritten under
+    /// the *prose* rule — which means setting `codeDash` to `.off` gave no
+    /// protection at all.
+    ///
+    /// So prefixes are peeled first, and each level carries its own
+    /// `LineScanner.ScanState`: a fence opened inside a blockquote closes
+    /// inside it, and the root's state survives the blockquote either way.
+    public struct ContainerState: Equatable, Sendable {
+        var containers: [Container] = []
+        /// `scans[d]` is the state of the content at depth `d`. `scans[0]` is
+        /// the document root, so there is always at least one.
+        var scans: [LineScanner.ScanState] = [LineScanner.ScanState()]
+
+        public init() {}
+
+        /// Seeds the root from a caller that tracks the block state itself —
+        /// §5.2's incremental pass, which carries one per line.
+        init(root: BlockState, paragraphOpen: Bool) {
+            scans[0].block = root
+            scans[0].paragraphOpen = paragraphOpen
+        }
+    }
+
+    /// One line with its container prefixes removed.
+    struct Peeled {
+        /// Line-relative, and all structural: `>` arrows and list markers.
+        var prefixes: [Range<Int>] = []
+        var contentStart = 0
+        /// The block state the *content* begins in.
+        var state: BlockState = .none
+        /// Whether a paragraph was open at the content's own level, which is
+        /// what decides whether a `[x]:` line can be a reference definition.
+        var paragraphOpen = false
+        var consumedQuote = false
+        var openedList = false
+    }
+
+    /// A leaf block swallows its lines whole, so no container marker inside one
+    /// is a marker at all — `> a` inside a fenced block is code, not a quote.
+    static func isLeafBlock(_ state: BlockState) -> Bool {
+        switch state {
+        case .fence, .indentedCode, .htmlBlock: true
+        case .none, .frontMatter: false
+        }
+    }
+
+    /// Peels this line's container prefixes, advances the scanner at every open
+    /// level, and reports the block state the content begins in.
+    static func peel(
+        _ line: Line, state: inout ContainerState, inFrontMatter: Bool
+    ) -> Peeled {
+        if inFrontMatter {
+            // Front matter is decided for the whole block (§3.1); nothing can
+            // be open across it.
+            state = ContainerState()
+            _ = LineScanner.step(&state.scans[0], line: line.text, insideFrontMatter: true)
+            return Peeled(state: .frontMatter)
+        }
+
+        let units = line.units
+        var peeled = Peeled()
+        var cursor = 0
+        var column = 0
+        var depth = 0
+        var levelStart = [0]
+        var levelColumn = [0]
+        let blank = isBlank(units, from: 0)
+
+        // 1. Continue the containers already open, outermost first.
+        matching: while depth < state.containers.count, !isLeafBlock(state.scans[depth].block) {
+            switch state.containers[depth] {
+            case .quote:
+                guard let marker = quoteMarker(units, from: cursor, column: column) else {
+                    break matching
+                }
+                peeled.prefixes.append(cursor..<marker.index)
+                cursor = marker.index
+                column = marker.column
+                peeled.consumedQuote = true
+            case .listItem(let indent):
+                // A blank line leaves a list item open but closes a blockquote,
+                // which is the whole reason the two are matched differently.
+                if !blank {
+                    guard let stop = consumeIndent(units, from: cursor, column: column,
+                                                   columns: indent)
+                    else { break matching }
+                    cursor = stop.index
+                    column = stop.column
+                }
+            }
+            depth += 1
+            levelStart.append(cursor)
+            levelColumn.append(column)
+        }
+        // Whatever did not match has closed, and its scanner state with it.
+        if depth < state.containers.count {
+            state.containers.removeSubrange(depth...)
+            state.scans.removeSubrange((depth + 1)...)
+        }
+
+        // 2. Open whatever this line starts, innermost last.
+        opening: while !isLeafBlock(state.scans[depth].block) {
+            guard let probe = markerProbe(units, from: cursor, column: column) else { break opening }
+            if units[probe.index] == 0x3E {                                   // '>'
+                var end = probe.index + 1
+                var endColumn = probe.column + 1
+                if end < units.count, units[end] == 0x20 || units[end] == 0x09 {
+                    endColumn = advance(column: endColumn, over: units[end])
+                    end += 1
+                }
+                peeled.prefixes.append(cursor..<end)
+                cursor = end
+                column = endColumn
+                peeled.consumedQuote = true
+                state.containers.append(.quote)
+                state.scans.append(LineScanner.ScanState())
+                depth += 1
+                levelStart.append(cursor)
+                levelColumn.append(column)
+                continue
+            }
+            // §6.2's inviolable row, and CommonMark's own precedence: a
+            // thematic break beats a list marker, which is what keeps `- - -`
+            // and `* * *` whole-line structural rather than a bullet plus text.
+            if isThematicBreak(units, from: probe.index) { break opening }
+            guard let end = listMarker(units, from: probe.index) else { break opening }
+            peeled.prefixes.append(cursor..<end)
+            let endColumn = columns(units, from: probe.index, to: end, startingAt: probe.column)
+            cursor = end
+            column = endColumn
+            peeled.openedList = true
+            state.containers.append(.listItem(indent: endColumn - levelColumn[depth]))
+            state.scans.append(LineScanner.ScanState())
+            depth += 1
+            levelStart.append(cursor)
+            levelColumn.append(column)
+        }
+
+        // 3. Advance every open level. Only the deepest one's answer describes
+        //    the content, but the outer ones have to keep up or a container
+        //    that closes later resumes from a stale state.
+        peeled.contentStart = cursor
+        peeled.paragraphOpen = state.scans[depth].paragraphOpen
+        var entry = BlockState.none
+        for level in 0...depth {
+            let body = levelStart[level] == 0
+                ? line.text
+                : String(decoding: units[levelStart[level]...], as: UTF16.self)
+            let reported = LineScanner.step(&state.scans[level], line: body,
+                                            insideFrontMatter: false)
+            if level == depth { entry = reported }
+        }
+        peeled.state = entry
+        return peeled
+    }
+
+    /// Up to three columns of slack, then `>` — CommonMark's blockquote marker.
+    private static func quoteMarker(
+        _ units: [UInt16], from start: Int, column: Int
+    ) -> (index: Int, column: Int)? {
+        guard let probe = markerProbe(units, from: start, column: column),
+              units[probe.index] == 0x3E
+        else { return nil }
+        var end = probe.index + 1
+        var endColumn = probe.column + 1
+        if end < units.count, units[end] == 0x20 || units[end] == 0x09 {
+            endColumn = advance(column: endColumn, over: units[end])
+            end += 1
+        }
+        return (end, endColumn)
+    }
+
+    /// The first non-blank character, provided it is within CommonMark's three
+    /// columns of slack. Four columns is indented code, and peeling a marker
+    /// out of it would turn a code line into a list.
+    private static func markerProbe(
+        _ units: [UInt16], from start: Int, column: Int
+    ) -> (index: Int, column: Int)? {
+        var index = start
+        var current = column
+        while index < units.count, units[index] == 0x20 || units[index] == 0x09 {
+            current = advance(column: current, over: units[index])
+            index += 1
+        }
+        guard index < units.count, current - column <= 3 else { return nil }
+        return (index, current)
+    }
+
+    /// Consumes exactly `columns` columns of leading whitespace, or fails.
+    private static func consumeIndent(
+        _ units: [UInt16], from start: Int, column: Int, columns: Int
+    ) -> (index: Int, column: Int)? {
+        var index = start
+        var current = column
+        while current - column < columns, index < units.count,
+              units[index] == 0x20 || units[index] == 0x09 {
+            current = advance(column: current, over: units[index])
+            index += 1
+        }
+        guard current - column >= columns else { return nil }
+        return (index, current)
+    }
+
+    /// Tabs advance to the next multiple of four, as CommonMark requires.
+    private static func advance(column: Int, over unit: UInt16) -> Int {
+        unit == 0x09 ? column + 4 - (column % 4) : column + 1
+    }
+
+    private static func columns(
+        _ units: [UInt16], from start: Int, to end: Int, startingAt column: Int
+    ) -> Int {
+        var current = column
+        for index in start..<min(end, units.count) {
+            current = advance(column: current, over: units[index])
+        }
+        return current
+    }
+
+    static func isBlank(_ units: [UInt16], from start: Int) -> Bool {
+        for index in start..<units.count where units[index] != 0x20 && units[index] != 0x09 {
+            return false
+        }
+        return true
+    }
+
     // MARK: - One line
 
     /// One line's contexts, given the block state it *begins* in. §6.5's live
     /// marks ride §5.2's incremental pass, which already tracks that state —
     /// without it a mark inside a fence would be misclassified as prose.
+    ///
+    /// This form peels containers from a fresh stack, so it sees `> ---` and
+    /// `* ---` as structural but cannot know a fence was opened inside a
+    /// blockquote three lines above. Callers that carry state across lines
+    /// should use the `container:` form, which can.
     public static func spans(
-        line text: String, state: BlockState, inFrontMatter: Bool, start: Int = 0
+        line text: String, state: BlockState, inFrontMatter: Bool,
+        paragraphOpen: Bool = false, start: Int = 0
     ) -> [ContextSpan] {
-        let units = Array(text.utf16)
-        return classify(Line(text: text, units: units, start: start),
-                        state: state, inFrontMatter: inFrontMatter)
+        var container = ContainerState(root: state, paragraphOpen: paragraphOpen)
+        return spans(line: text, container: &container, inFrontMatter: inFrontMatter, start: start)
     }
 
-    private static func classify(
-        _ line: Line, state: BlockState, inFrontMatter: Bool
+    /// One line's contexts, advancing the caller's carried container state.
+    ///
+    /// The state is advanced even for a blank line and even when the line
+    /// yields no spans: a blank line closes a blockquote, and a caller that
+    /// skipped it would keep the quote open for the rest of the document.
+    public static func spans(
+        line text: String, container: inout ContainerState, inFrontMatter: Bool, start: Int = 0
     ) -> [ContextSpan] {
-        let whole = line.start..<(line.start + line.units.count)
+        let units = Array(text.utf16)
+        let line = Line(text: text, units: units, start: start)
+        let peeled = peel(line, state: &container, inFrontMatter: inFrontMatter)
+        return classify(line, peeled: peeled)
+    }
+
+    /// Carries the container state over a line without classifying it — what
+    /// §5.2's catch-up loop needs, where the state machine has to keep up but
+    /// nothing is painted.
+    public static func advance(
+        _ container: inout ContainerState, line text: String, inFrontMatter: Bool
+    ) {
+        let units = Array(text.utf16)
+        _ = peel(Line(text: text, units: units, start: 0), state: &container,
+                 inFrontMatter: inFrontMatter)
+    }
+
+    private static func classify(_ line: Line, peeled: Peeled) -> [ContextSpan] {
         guard !line.units.isEmpty else { return [] }
+        let start = peeled.contentStart
+        let content = start..<line.units.count
 
         // A front-matter fence is structural; the body between the fences is
         // front matter (§6.2 gives them different rules).
-        if inFrontMatter {
-            return [ContextSpan(range: whole,
-                                context: isFence(line.units) ? .structural : .frontMatter)]
+        if peeled.state == .frontMatter {
+            return [span(line, 0..<line.units.count,
+                         isFence(line.units, from: 0) ? .structural : .frontMatter)]
         }
-        switch state {
+
+        var spans = peeled.prefixes.map { span(line, $0, .structural) }
+
+        switch peeled.state {
         case .fence:
             // The opening and closing fence lines are structural; the body is
             // code. `LineScanner` reports the state a line *begins* in, so an
             // opening fence still reads `.none` and is handled below.
-            return [ContextSpan(range: whole,
-                                context: isFence(line.units) ? .structural : .code)]
+            spans.append(span(line, content,
+                              isFence(line.units, from: start) ? .structural : .code))
+            return spans
         case .indentedCode:
-            return [ContextSpan(range: whole, context: .code)]
+            spans.append(span(line, content, .code))
+            return spans
         case .htmlBlock:
-            return htmlSpans(line, from: 0)
+            spans.append(contentsOf: htmlSpans(line, from: start))
+            return spans
         case .none, .frontMatter:
             break
         }
 
-        // Whole-line structural forms. Getting these wrong is how a `---`
-        // becomes an em dash and takes a thematic break or a table with it.
-        if isFence(line.units) || isThematicBreak(line.units)
-            || isSetextUnderline(line.units) || isTableDelimiter(line.units) {
-            return [ContextSpan(range: whole, context: .structural)]
+        // Whole-line structural forms, tested on the content rather than the
+        // raw line. Getting these wrong is how a `---` becomes an em dash and
+        // takes a thematic break, a table or a setext heading with it.
+        // A setext underline is the one shape a line-local pass cannot see on
+        // its own — `--` under a paragraph is a heading, `--` anywhere else is
+        // a paragraph of its own and §6.2 wants its en dash — so it is asked
+        // only where a paragraph is open, exactly as §5.1 does.
+        if isFence(line.units, from: start) || isThematicBreak(line.units, from: start)
+            || (peeled.paragraphOpen && isSetextUnderline(line.units, from: start))
+            || isTableDelimiter(line.units, from: start) {
+            spans.append(span(line, content, .structural))
+            return spans
         }
 
-        // A reference definition is a whole-line form with its own title rule.
-        if let spans = referenceDefinition(line) { return spans }
+        // A reference definition is a whole-line form with its own title rule —
+        // but only where a block can start. A paragraph continuation beginning
+        // `[x]:` is prose, and treating it as a definition straightened the
+        // author's own curly quotes and skipped the line's real repairs. The
+        // preprocessor has carried the same guard since §3.1.
+        if !peeled.paragraphOpen, let definition = referenceDefinition(line, from: start) {
+            return spans + definition
+        }
 
-        // Leading block markers — blockquote arrows, list bullets, heading
-        // hashes — are structural; the remainder is content.
-        var cursor = 0
-        var spans: [ContextSpan] = []
-        cursor = consumeBlockMarkers(line, into: &spans, from: cursor)
+        var cursor = start
+        // A callout tag sits immediately after the arrow (§3.3).
+        if peeled.consumedQuote, let tag = calloutTag(line, from: cursor) {
+            spans.append(span(line, cursor..<tag, .address))
+            cursor = tag
+        }
+        // A task box is machinery, not prose.
+        if peeled.openedList, let box = taskBox(line.units, from: cursor) {
+            spans.append(span(line, cursor..<box, .structural))
+            cursor = box
+        }
+        if let hashes = headingMarker(line.units, from: cursor) {
+            spans.append(span(line, cursor..<hashes, .structural))
+            cursor = hashes
+        }
         spans.append(contentsOf: inlineSpans(line, from: cursor))
         return spans
     }
 
-    /// Blockquote arrows, list markers and heading hashes, in that order.
-    private static func consumeBlockMarkers(
-        _ line: Line, into spans: inout [ContextSpan], from start: Int
-    ) -> Int {
-        var cursor = start
-        var changed = true
-        while changed {
-            changed = false
-            var probe = cursor
-            while probe < line.units.count, line.units[probe] == 0x20 || line.units[probe] == 0x09 {
-                probe += 1
-            }
-            guard probe < line.units.count else { break }
-            let unit = line.units[probe]
-
-            if unit == 0x3E {                                   // '>'
-                var end = probe + 1
-                if end < line.units.count, line.units[end] == 0x20 { end += 1 }
-                spans.append(span(line, cursor..<end, .structural))
-                cursor = end
-                changed = true
-                // A callout tag sits immediately after the arrow (§3.3).
-                if let tag = calloutTag(line, from: cursor) {
-                    spans.append(span(line, cursor..<tag, .address))
-                    cursor = tag
-                }
-                continue
-            }
-            if unit == 0x23 {                                   // '#'
-                var end = probe
-                while end < line.units.count, line.units[end] == 0x23 { end += 1 }
-                if end < line.units.count, line.units[end] == 0x20 || end == line.units.count {
-                    spans.append(span(line, cursor..<end, .structural))
-                    cursor = end
-                    changed = true
-                }
-                continue
-            }
-            if let end = listMarker(line.units, from: probe) {
-                spans.append(span(line, cursor..<end, .structural))
-                cursor = end
-                changed = true
-                // A task box is machinery, not prose.
-                if let box = taskBox(line.units, from: cursor) {
-                    spans.append(span(line, cursor..<box, .structural))
-                    cursor = box
-                }
-                continue
-            }
-        }
-        return cursor
+    /// An ATX heading's hashes, which are structural; the text after them is
+    /// prose.
+    static func headingMarker(_ units: [UInt16], from start: Int) -> Int? {
+        var probe = start
+        while probe < units.count, units[probe] == 0x20 || units[probe] == 0x09 { probe += 1 }
+        guard probe < units.count, units[probe] == 0x23 else { return nil }        // '#'
+        var end = probe
+        while end < units.count, units[end] == 0x23 { end += 1 }
+        guard end - probe <= 6 else { return nil }
+        guard end == units.count || units[end] == 0x20 || units[end] == 0x09 else { return nil }
+        return end
     }
 
     // MARK: - Inline constructs
@@ -230,6 +491,20 @@ public enum RepairLexer {
                 continue
             }
             if unit == 0x3C {                                                   // <
+                // Comments, processing instructions, declarations and CDATA
+                // come first: `<!--` fails both recognisers below, so it used
+                // to fall through to prose and `!--` was read as a two-hyphen
+                // dash run. `<!-- TODO -- fix later -->` became
+                // `<!– TODO – fix later –>`, destroying the htmlBlock and
+                // publishing the hidden text — verified on HEAD 7b79214, and
+                // idempotent, so a second run did not repair it.
+                if let end = htmlDeclaration(units, from: cursor) {
+                    closeProse(cursor)
+                    spans.append(span(line, cursor..<end, .address))
+                    cursor = end
+                    proseStart = cursor
+                    continue
+                }
                 if let end = autolink(units, from: cursor) {
                     closeProse(cursor)
                     spans.append(span(line, cursor..<end, .address))
@@ -317,6 +592,49 @@ public enum RepairLexer {
         return nil
     }
 
+    /// CommonMark's HTML comment, processing instruction, declaration and CDATA
+    /// forms — the same openers `LineScanner.opensHTMLBlock` already knows, so
+    /// the block scanner and the lexer agree about what a `<!--` is.
+    ///
+    /// An unterminated opener claims the rest of the line. A comment opened on
+    /// one line and closed on another is an HTML *block*, and every line of it
+    /// has to stay out of the dash rule's way; claiming only as far as a `-->`
+    /// that is not there would put the opening line back into prose.
+    static func htmlDeclaration(_ units: [UInt16], from start: Int) -> Int? {
+        guard start + 1 < units.count else { return nil }
+        if units[start + 1] == 0x3F {                                       // <?
+            return terminator(units, from: start + 2, closing: [0x3F, 0x3E]) ?? units.count
+        }
+        guard units[start + 1] == 0x21 else { return nil }                  // <!
+        if matches(units, at: start + 2, [0x2D, 0x2D]) {                    // <!--
+            return terminator(units, from: start + 4, closing: [0x2D, 0x2D, 0x3E]) ?? units.count
+        }
+        if matches(units, at: start + 2, Array("[CDATA[".utf16)) {
+            return terminator(units, from: start + 9, closing: [0x5D, 0x5D, 0x3E]) ?? units.count
+        }
+        // A declaration is `<!` plus a name. Without the letter, prose
+        // containing a stray `<!` would be blanketed to the end of the line and
+        // its real repairs skipped.
+        guard start + 2 < units.count, isLetter(units[start + 2]) else { return nil }
+        return terminator(units, from: start + 3, closing: [0x3E]) ?? units.count
+    }
+
+    static func matches(_ units: [UInt16], at start: Int, _ pattern: [UInt16]) -> Bool {
+        guard start + pattern.count <= units.count else { return false }
+        for offset in pattern.indices where units[start + offset] != pattern[offset] { return false }
+        return true
+    }
+
+    /// One past the first occurrence of `closing`, or nil.
+    static func terminator(_ units: [UInt16], from start: Int, closing: [UInt16]) -> Int? {
+        var probe = max(0, start)
+        while probe + closing.count <= units.count {
+            if matches(units, at: probe, closing) { return probe + closing.count }
+            probe += 1
+        }
+        return nil
+    }
+
     static func autolink(_ units: [UInt16], from start: Int) -> Int? {
         var probe = start + 1
         var sawColon = false
@@ -346,7 +664,14 @@ public enum RepairLexer {
                 return (spans, probe + 1)
             }
             if isQuote(unit) {
-                guard let close = matchingQuote(units, from: probe) else { return nil }
+                guard let close = matchingQuote(units, from: probe) else {
+                    // An unmatched quote is an ordinary character in a tag, not
+                    // a reason to abandon the tag: bailing here dropped the
+                    // whole construct into prose, where its apostrophe was
+                    // curled and the tag stopped parsing.
+                    probe += 1
+                    continue
+                }
                 // The delimiters stay machinery; only the value inside is the
                 // attribute context, so a quote *is* replaceable at the edges.
                 spans.append(span(line, plainStart..<probe, .address))
@@ -450,19 +775,28 @@ public enum RepairLexer {
         let destinationStart = probe
 
         // Find the closing paren, skipping any inside a quoted title.
+        //
+        // A quote only opens a *title* where CommonMark puts one: after
+        // whitespace, with its mate closing just before the `)`. Anything else
+        // is part of the destination. Treating the first quote as a title
+        // opener and abandoning the whole construct when it had no mate is how
+        // `[d](https://x.test/O'Brien)` fell through to prose and shipped as
+        // `O’Brien` — a broken href, verified through `MarkdownPipeline.render`
+        // on HEAD 7b79214.
         var titleStart: Int?
         var titleEnd: Int?
         var scan = probe + 1
         while scan < units.count {
             if units[scan] == 0x5C { scan += 2; continue }
-            if isQuote(units[scan]), titleStart == nil {
-                guard let close = matchingQuote(units, from: scan) else { return nil }
+            if units[scan] == 0x29 { break }                                      // ')'
+            if isQuote(units[scan]), titleStart == nil, scan > probe + 1,
+               isSpace(units[scan - 1]), let close = matchingQuote(units, from: scan),
+               endsConstruct(units, after: close) {
                 titleStart = scan
                 titleEnd = close
                 scan = close + 1
                 continue
             }
-            if units[scan] == 0x29 { break }                                      // ')'
             scan += 1
         }
         guard scan < units.count, units[scan] == 0x29 else { return nil }
@@ -483,10 +817,20 @@ public enum RepairLexer {
         return (spans, end)
     }
 
+    static func isSpace(_ unit: UInt16) -> Bool { unit == 0x20 || unit == 0x09 }
+
+    /// Whether nothing but whitespace stands between a closing title quote and
+    /// the `)` that ends the link.
+    static func endsConstruct(_ units: [UInt16], after close: Int) -> Bool {
+        var probe = close + 1
+        while probe < units.count, isSpace(units[probe]) { probe += 1 }
+        return probe < units.count && units[probe] == 0x29
+    }
+
     /// `[label]: destination "title"` — a whole-line form.
-    static func referenceDefinition(_ line: Line) -> [ContextSpan]? {
+    static func referenceDefinition(_ line: Line, from start: Int) -> [ContextSpan]? {
         let units = line.units
-        var probe = 0
+        var probe = start
         while probe < units.count, units[probe] == 0x20 { probe += 1 }
         guard probe < units.count, units[probe] == 0x5B else { return nil }
         let labelStart = probe
@@ -498,12 +842,12 @@ public enum RepairLexer {
         // §6.2 puts footnote bodies squarely in prose, and its body carries
         // inline constructs of its own.
         if labelStart + 1 < units.count, units[labelStart + 1] == 0x5E {
-            return [span(line, 0..<afterColon, .address)]
+            return [span(line, start..<afterColon, .address)]
                 + inlineSpans(line, from: afterColon)
         }
 
         var spans: [ContextSpan] = []
-        spans.append(span(line, 0..<afterColon, .address))
+        spans.append(span(line, start..<afterColon, .address))
 
         var scan = afterColon
         while scan < units.count, !isQuote(units[scan]) { scan += 1 }
@@ -517,17 +861,48 @@ public enum RepairLexer {
         return spans
     }
 
+    /// A line inside an HTML block: the markup is machinery, the attribute
+    /// values are §6.2's own context.
+    ///
+    /// It used to recognise a tag only where the tag *ended* the line, so an
+    /// indented `<a href="…">` inside a block was blanketed `.address` and its
+    /// attributes were never repaired.
     private static func htmlSpans(_ line: Line, from start: Int) -> [ContextSpan] {
-        if let tag = htmlTag(line, from: start), tag.end >= line.units.count {
-            return tag.spans
+        var spans: [ContextSpan] = []
+        var cursor = start
+        var plainStart = start
+        while cursor < line.units.count {
+            if line.units[cursor] == 0x3C {                                       // '<'
+                if let end = htmlDeclaration(line.units, from: cursor) {
+                    cursor = end
+                    continue
+                }
+                if let tag = htmlTag(line, from: cursor) {
+                    if cursor > plainStart {
+                        spans.append(span(line, plainStart..<cursor, .address))
+                    }
+                    spans.append(contentsOf: tag.spans)
+                    cursor = tag.end
+                    plainStart = cursor
+                    continue
+                }
+            }
+            cursor += 1
         }
-        return [span(line, start..<line.units.count, .address)]
+        if plainStart < line.units.count {
+            spans.append(span(line, plainStart..<line.units.count, .address))
+        }
+        return spans
     }
 
     // MARK: - Whole-line shapes
 
-    static func isFence(_ units: [UInt16]) -> Bool {
-        var probe = 0
+    /// Each of these is asked about the line's *content* — what is left once
+    /// the container prefixes are peeled — so `> ---` and `1. ---` are as
+    /// structural as a bare `---`.
+
+    static func isFence(_ units: [UInt16], from start: Int = 0) -> Bool {
+        var probe = start
         while probe < units.count, units[probe] == 0x20 { probe += 1 }
         guard probe < units.count else { return false }
         let marker = units[probe]
@@ -539,10 +914,12 @@ public enum RepairLexer {
         return run >= 3
     }
 
-    static func isThematicBreak(_ units: [UInt16]) -> Bool {
+    static func isThematicBreak(_ units: [UInt16], from start: Int = 0) -> Bool {
         var count = 0
         var marker: UInt16?
-        for unit in units {
+        guard start < units.count else { return false }
+        for index in start..<units.count {
+            let unit = units[index]
             if unit == 0x20 || unit == 0x09 { continue }
             if unit == 0x2D || unit == 0x2A || unit == 0x5F {
                 if let marker, marker != unit { return false }
@@ -555,8 +932,8 @@ public enum RepairLexer {
         return count >= 3
     }
 
-    static func isSetextUnderline(_ units: [UInt16]) -> Bool {
-        var probe = 0
+    static func isSetextUnderline(_ units: [UInt16], from start: Int = 0) -> Bool {
+        var probe = start
         while probe < units.count, units[probe] == 0x20 { probe += 1 }
         guard probe < units.count, units[probe] == 0x3D || units[probe] == 0x2D else { return false }
         let marker = units[probe]
@@ -565,16 +942,23 @@ public enum RepairLexer {
         return probe == units.count
     }
 
-    static func isTableDelimiter(_ units: [UInt16]) -> Bool {
+    /// A GFM delimiter row needs a pipe as well as a dash. Without that check a
+    /// line whose content is just `--` — a list item reading `* --`, say —
+    /// counted as a delimiter row and its dash was left alone, where cmark sees
+    /// ordinary prose and §6.2 asks for an en dash.
+    static func isTableDelimiter(_ units: [UInt16], from start: Int = 0) -> Bool {
         var sawDash = false
-        for unit in units {
-            switch unit {
+        var sawPipe = false
+        guard start < units.count else { return false }
+        for index in start..<units.count {
+            switch units[index] {
             case 0x2D: sawDash = true
-            case 0x7C, 0x3A, 0x20, 0x09: continue
+            case 0x7C: sawPipe = true
+            case 0x3A, 0x20, 0x09: continue
             default: return false
             }
         }
-        return sawDash
+        return sawDash && sawPipe
     }
 
     static func listMarker(_ units: [UInt16], from start: Int) -> Int? {

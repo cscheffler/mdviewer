@@ -11,6 +11,32 @@ extension URL {
     }
 }
 
+/// One ranged replacement. §6.4 applies a batch of them as a *single* undoable
+/// action, which a whole-buffer `replaceText` can never be.
+public struct TextEdit: Sendable, Equatable {
+    public let range: NSRange
+    public let replacement: String
+
+    public init(range: NSRange, replacement: String) {
+        self.range = range
+        self.replacement = replacement
+    }
+}
+
+/// What the bound editor lends the document for §6.4's edits.
+///
+/// `Document` owns the text and the undo manager (§2.4) but not the view, and
+/// two things about a programmatic edit are the view's: the typing undo group
+/// it has to break, and the caret it has to put back. One editor serves every
+/// tab, so these are installed per bind and cleared on the way out.
+@MainActor
+public struct EditorHooks {
+    public var breakUndoCoalescing: () -> Void = {}
+    public var select: (NSRange) -> Void = { _ in }
+
+    public init() {}
+}
+
 /// One file — or one untitled buffer. `NSTextStorage` is the single source of
 /// truth for text; there is no parallel model string kept in sync (§2.4).
 @MainActor
@@ -49,6 +75,10 @@ public final class Document {
     @ObservationIgnored let undoManager = UndoManager()
 
     @ObservationIgnored private var editObserver: StorageEditObserver?
+
+    /// Installed by whichever editor is showing this document; inert otherwise,
+    /// so a background tab and a unit test both still get a working edit.
+    @ObservationIgnored public var editorHooks = EditorHooks()
 
     /// What the file on disk holds, as a length and a hash. `isDirty` is
     /// "differs from what was saved", not "has ever been edited": undo takes a
@@ -154,6 +184,86 @@ public final class Document {
         // A silent reload makes the buffer the file again; a dirty one leaves
         // the file's own state unknown, so the old baseline is kept.
         if !markingDirty { recordSavedState() }
+    }
+
+    // MARK: - Ranged edits (§6.4)
+
+    /// Applies ranged edits as a **single undoable action**, and puts the caret
+    /// where the caller asks.
+    ///
+    /// §6.4 requires exactly this and it did not exist: every typography action
+    /// went through `replaceText`, which swaps the whole buffer and registers
+    /// no undo at all — there was no `registerUndo` anywhere in the package.
+    /// Two things followed, both verified on HEAD 7b79214: the change could not
+    /// be undone, and ⌘Z after typing then ⌃⌘T raised `NSRangeException`,
+    /// because the text view goes on extending its coalesced typing entry and
+    /// that entry then pointed past the end of a shortened buffer. Breaking the
+    /// coalescing first is what stops the crash; the inverse edits below are
+    /// what make the action undoable.
+    ///
+    /// `wasSelecting` is where the caret was, so undo puts it back: an undo
+    /// that leaves the caret at the far end of the document is barely an undo.
+    @discardableResult
+    public func applyEdits(
+        _ edits: [TextEdit], actionName: String,
+        selecting: NSRange? = nil, wasSelecting: NSRange? = nil
+    ) -> Bool {
+        guard !edits.isEmpty else { return false }
+        editorHooks.breakUndoCoalescing()
+        let inverse = perform(edits)
+        guard !inverse.isEmpty else { return false }
+        undoManager.registerUndo(withTarget: self) { document in
+            // UndoManager invokes on the thread that registered, which for this
+            // app is always the main actor.
+            MainActor.assumeIsolated {
+                document.applyEdits(inverse, actionName: actionName,
+                                    selecting: wasSelecting, wasSelecting: selecting)
+            }
+        }
+        undoManager.setActionName(actionName)
+        if let selecting { editorHooks.select(selecting) }
+        return true
+    }
+
+    /// The primitive. **Back to front by offset** so earlier ranges stay valid
+    /// as lengths change (§6.4) — `--` → `–` shrinks by one. Returns the edits
+    /// that put the buffer back.
+    ///
+    /// The inverse is measured in the *new* text, which is not the same
+    /// coordinate system the forward edits are given in. Applying back to front
+    /// lets each forward edit keep its original offset, because only the text
+    /// above it has moved; but once every edit has landed, an edit that started
+    /// at offset L sits at L plus the length change of every edit *below* it.
+    /// Reusing the forward offsets for the inverse therefore undoes at the
+    /// wrong place, one shrinking dash at a time: verified in the running app,
+    /// where ⌘Z after ⌃⌘T turned `"more" -- again.` into `""ore""———again..`.
+    @discardableResult
+    func perform(_ edits: [TextEdit]) -> [TextEdit] {
+        let ordered = edits
+            .filter { $0.range.location >= 0 && $0.range.length >= 0
+                      && NSMaxRange($0.range) <= storage.length }
+            .sorted { $0.range.location < $1.range.location }
+        guard !ordered.isEmpty else { return [] }
+
+        // The originals are read before anything moves, so every forward range
+        // still addresses the text it was computed against.
+        var inverse: [TextEdit] = []
+        var shift = 0
+        for edit in ordered {
+            let length = (edit.replacement as NSString).length
+            inverse.append(TextEdit(
+                range: NSRange(location: edit.range.location + shift, length: length),
+                replacement: storage.attributedSubstring(from: edit.range).string
+            ))
+            shift += length - edit.range.length
+        }
+
+        storage.beginEditing()
+        for edit in ordered.reversed() {
+            storage.replaceCharacters(in: edit.range, with: edit.replacement)
+        }
+        storage.endEditing()
+        return inverse
     }
 
     /// Writes atomically, reproducing the recorded encoding, BOM and line

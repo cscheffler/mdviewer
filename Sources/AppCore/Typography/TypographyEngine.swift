@@ -161,28 +161,45 @@ public enum TypographyEngine {
         replacement: String, rule: TypographyRule, context: TypographyContext,
         confidence: Confidence, ignores: [IgnoredSubstitution]
     ) {
+        let original = String(decoding: units[range], as: UTF16.self)
         // §6.5: an ignore is part of the function's input, so it is consulted
         // here rather than filtered by the caller — §6.6 asserts idempotence
         // with a non-empty list.
         let ignored = ignores.contains {
-            IgnoreKey.matches($0, rule: rule, in: units, at: range.lowerBound)
+            IgnoreKey.matches($0, rule: rule, character: original, in: units, at: range.lowerBound)
         }
         guard !ignored else { return }
         found.append(Substitution(
             range: range,
             replacement: replacement,
-            original: String(decoding: units[range], as: UTF16.self),
+            original: original,
             rule: rule, context: context, confidence: confidence
         ))
     }
 
+    /// Why a substitution was not applied. Automatic mode holds back what §6.3
+    /// calls ambiguous; the confirm walk holds back what the *reader* skipped,
+    /// and calling that "ambiguous" told them the tool was unsure when it was
+    /// not.
+    public enum Skip: Sendable {
+        case ambiguous, chosen
+    }
+
     /// A summary line for §6.4's automatic mode.
-    public static func summary(_ applied: [Substitution], skipped: Int) -> String {
+    public static func summary(
+        _ applied: [Substitution], skipped: Int, skip: Skip = .ambiguous, blocked: Int = 0
+    ) -> String {
         let quotes = applied.filter { $0.rule != .proseDash && $0.rule != .codeDash }.count
         let dashes = applied.count - quotes
         var text = "\(applied.count) change\(applied.count == 1 ? "" : "s")"
         if !applied.isEmpty { text += ": \(quotes) quote\(quotes == 1 ? "" : "s"), \(dashes) dash\(dashes == 1 ? "" : "es")" }
-        if skipped > 0 { text += ". \(skipped) skipped as ambiguous" }
+        if skipped > 0 {
+            text += ". \(skipped) skipped\(skip == .ambiguous ? " as ambiguous" : "")"
+        }
+        if blocked > 0 {
+            text += ". \(blocked) held back — applying \(blocked == 1 ? "it" : "them") "
+                + "would have changed the document's structure"
+        }
         return text + "."
     }
 }

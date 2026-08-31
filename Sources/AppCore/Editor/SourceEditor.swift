@@ -12,6 +12,8 @@ struct SourceEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let editor = Editor(document: tab.document)
         editor.textView.delegate = context.coordinator
+        context.coordinator.settings = settings
+        context.coordinator.workspace = workspace
         context.coordinator.connectSync(editor)
         editor.textView.openFiles = { [workspace] urls in
             DocumentActions.open(urls, in: workspace)
@@ -23,18 +25,25 @@ struct SourceEditor: NSViewRepresentable {
     /// One editor serves every tab: it is rebound rather than rebuilt, so the
     /// caret and the sync position are carried on the `TabModel` (§2.4).
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.settings = settings
+        context.coordinator.workspace = workspace
         context.coordinator.show(tab)
         context.coordinator.editor?.apply(settings.editorSettings)
         // §6.5's toggle. Pushed on every update because one highlighter serves
         // each document and the toggle is global.
-        context.coordinator.editor?.applyTypography(
-            settings.highlightsTypography ? settings.typographyRules : nil)
+        context.coordinator.refreshTypography()
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var tab: TabModel
         var editor: Editor?
+        /// Pushed from `updateNSView`: §6.5's popover has to run the same rules
+        /// and the same ignore list the command does, and the coordinator is
+        /// built before there is any environment to read them from.
+        var settings: SettingsStore?
+        var workspace: Workspace?
+        private var popover: NSPopover?
         private nonisolated(unsafe) var scrollObserver: NSObjectProtocol?
 
         init(tab: TabModel) { self.tab = tab }
@@ -92,6 +101,84 @@ struct SourceEditor: NSViewRepresentable {
 
         private func registerMover(for tab: TabModel, editor: Editor) {
             tab.moveEditor = { [weak editor] target in editor?.scroll(to: target) }
+            editor.textView.clickedAt = { [weak self] offset in
+                self?.presentTypographyPopover(at: offset)
+            }
+        }
+
+        /// §6.5's toggle and ignore list, pushed into the pass that paints.
+        func refreshTypography() {
+            guard let settings, let editor else { return }
+            editor.applyTypography(
+                settings.highlightsTypography ? settings.typographyRules : nil,
+                ignores: TypographyActions.ignores(for: tab, in: settings))
+        }
+
+        /// §6.5: click a mark → a popover showing before and after, with **Fix**
+        /// and **Ignore**. Nothing offered this before; the confirm sheet was
+        /// the only route to an Ignore, and it is unreachable in the default
+        /// automatic mode.
+        ///
+        /// The storage is asked first, which is a constant-time attribute
+        /// lookup: the engine below is a whole-document lex, and running it on
+        /// every click in a 10,000-line file is not something §12 has room for.
+        private func presentTypographyPopover(at offset: Int) {
+            popover?.performClose(nil)
+            popover = nil
+            guard let editor, let settings, let workspace,
+                  settings.highlightsTypography,
+                  let storage = editor.textView.textStorage, storage.length > 0
+            else { return }
+            // `mouseDown` returns only once the text view has finished tracking,
+            // so a *drag* that began on a mark arrives here too. Selecting a
+            // paragraph that starts with a quote should not pop a panel over
+            // the thing being selected.
+            guard editor.textView.selectedRange().length == 0 else { return }
+            let probe = min(max(0, offset), storage.length - 1)
+            let marked = storage.attribute(LiveMarks.markKey, at: probe, effectiveRange: nil) != nil
+                ? probe
+                : (probe > 0
+                    && storage.attribute(LiveMarks.markKey, at: probe - 1, effectiveRange: nil) != nil
+                    ? probe - 1 : nil)
+            let target = tab
+            guard let marked,
+                  let hit = TypographyActions.suggestion(at: marked, in: target, settings: settings)
+            else { return }
+
+            let content = TypographyPopover(
+                tab: target, substitution: hit,
+                fix: { [weak self] in
+                    TypographyActions.fix(hit, in: target, settings: settings)
+                    self?.finishPopover()
+                },
+                ignore: { [weak self] in
+                    TypographyActions.ignore(hit, in: target, settings: settings)
+                    self?.finishPopover()
+                }
+            )
+            .environment(workspace)
+            .environment(settings)
+
+            let shown = NSPopover()
+            shown.behavior = .transient
+            shown.contentViewController = NSHostingController(rootView: content)
+            shown.show(relativeTo: editor.rect(of: hit.range), of: editor.textView,
+                       preferredEdge: .maxY)
+            popover = shown
+        }
+
+        private func finishPopover() {
+            popover?.performClose(nil)
+            popover = nil
+            refreshTypography()
+            recount()
+        }
+
+        /// §6.5's toolbar count, recomputed off-main behind a debounce.
+        func recount() {
+            guard let settings else { return }
+            tab.recountSuggestions(rules: settings.typographyRules,
+                                   ignores: TypographyActions.ignores(for: tab, in: settings))
         }
 
         /// Reports where the reader has scrolled this pane to (§7.3).
@@ -132,6 +219,16 @@ struct SourceEditor: NSViewRepresentable {
         /// tab shares one manager and ⌘Z in one reverts an edit in another.
         func undoManager(for view: NSTextView) -> UndoManager? {
             tab.document.undoManager
+        }
+
+        /// §6.4's scope and §6.5's three keystrokes all read
+        /// `tab.selectedRange`, and until this existed nothing wrote it except
+        /// a tab switch and a scroll: clicking a paragraph and pressing ⌃⌘T
+        /// silently widened the scope to the whole file (verified live with
+        /// real clicks and AX readback on HEAD 7b79214).
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let editor, notification.object as AnyObject === editor.textView else { return }
+            tab.selectedRange = editor.textView.selectedRange()
         }
 
         func stashViewState(from editor: Editor) {
@@ -638,18 +735,50 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
     }
 
     /// §6.5: turning the marks on or off repaints, because they are painted
-    /// by the same pass that paints everything else.
-    func applyTypography(_ rules: TypographyRules?) {
+    /// by the same pass that paints everything else. So does adding an ignore —
+    /// the mark the reader just dismissed has to stop being painted.
+    func applyTypography(_ rules: TypographyRules?, ignores: [IgnoredSubstitution] = []) {
         guard let document = boundDocument else { return }
-        guard document.highlighter.typographyRules != rules else { return }
+        guard document.highlighter.typographyRules != rules
+            || document.highlighter.typographyIgnores != ignores else { return }
         document.highlighter.typographyRules = rules
+        document.highlighter.typographyIgnores = ignores
         document.highlighter.invalidate()
         document.highlighter.rebuild(document.storage, visible: visibleCharacterRange)
     }
 
+    /// Where a character range sits in the text view, for §6.5's popover.
+    func rect(of range: Range<Int>) -> NSRect {
+        let nsRange = NSRange(location: range.lowerBound, length: max(1, range.count))
+        let screen = textView.firstRect(forCharacterRange: nsRange, actualRange: nil)
+        guard let window = textView.window, screen != .zero else {
+            return NSRect(origin: .zero, size: NSSize(width: 1, height: 1))
+        }
+        return textView.convert(window.convertFromScreen(screen), from: nil)
+    }
+
+    /// Puts the caret somewhere and shows it. §6.5's ⌃⌘] / ⌃⌘[ computed a
+    /// target and wrote it to a model property nothing read back, so the caret
+    /// never moved.
+    func select(_ range: NSRange) {
+        let length = textView.textStorage?.length ?? 0
+        let location = min(max(range.location, 0), length)
+        textView.setSelectedRange(
+            NSRange(location: location, length: min(max(0, range.length), length - location)))
+        textView.scrollRangeToVisible(textView.selectedRange())
+    }
+
     func bind(to document: Document, selection: NSRange) {
         document.attach(layoutManager)
+        // The hooks belong to whichever document is on screen: one editor
+        // serves every tab (§2.4), so the outgoing one must not keep a caret
+        // handler that would move *this* view.
+        if boundDocument !== document { boundDocument?.editorHooks = EditorHooks() }
         boundDocument = document
+        var hooks = EditorHooks()
+        hooks.breakUndoCoalescing = { [weak self] in self?.textView.breakUndoCoalescing() }
+        hooks.select = { [weak self] range in self?.select(range) }
+        document.editorHooks = hooks
         // The window the cache covers belongs to the document that just left.
         invalidateAnchorCache()
         document.storage.delegate = self
@@ -722,6 +851,9 @@ final class EditorTextView: NSTextView {
     /// counts all of it as the reader driving.
     var userInput: (@MainActor () -> Void)?
 
+    /// §6.5's click-a-mark, in character offsets.
+    var clickedAt: (@MainActor (Int) -> Void)?
+
     override func keyDown(with event: NSEvent) {
         userInput?()
         super.keyDown(with: event)
@@ -730,6 +862,11 @@ final class EditorTextView: NSTextView {
     override func mouseDown(with event: NSEvent) {
         userInput?()
         super.mouseDown(with: event)
+        // After `super`, so the caret has already moved: a popover that
+        // appeared before the click landed would be anchored to the previous
+        // selection.
+        guard event.clickCount == 1 else { return }
+        clickedAt?(characterIndexForInsertion(at: convert(event.locationInWindow, from: nil)))
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {

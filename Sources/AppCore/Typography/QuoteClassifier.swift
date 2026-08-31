@@ -40,12 +40,32 @@ public enum QuoteClassifier {
         return .punctuation
     }
 
+    /// A combining mark has no class of its own: it belongs to the character it
+    /// is attached to.
+    ///
+    /// Decomposed text is what makes this matter. In NFD, `cafe\u{301}'s` puts
+    /// U+0301 immediately before the apostrophe; read as punctuation it hit
+    /// §6.3's "punctuation before, letter after" row and produced an *opening*
+    /// quote at high confidence — `café‘s` — silently applied, where both NFC
+    /// and ASCII correctly give `’` (verified on HEAD 7b79214).
+    static func isCombining(_ unit: UInt16) -> Bool {
+        guard let scalar = Unicode.Scalar(UInt32(unit)) else { return false }
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: return true
+        default: return false
+        }
+    }
+
     /// `units[index]` must be a quote.
     public static func classify(_ units: [UInt16], at index: Int) -> Verdict {
         let unit = units[index]
         let isSingle = RepairLexer.singleQuotes.contains(unit)
-        let before = classOf(index > 0 ? units[index - 1] : nil)
-        let after = classOf(index + 1 < units.count ? units[index + 1] : nil)
+        var back = index - 1
+        while back >= 0, isCombining(units[back]) { back -= 1 }
+        var forward = index + 1
+        while forward < units.count, isCombining(units[forward]) { forward += 1 }
+        let before = classOf(back >= 0 ? units[back] : nil)
+        let after = classOf(forward < units.count ? units[forward] : nil)
 
         // A measurement. Checked before everything else: `30"` would otherwise
         // read as a closing quote and be curled into nonsense.

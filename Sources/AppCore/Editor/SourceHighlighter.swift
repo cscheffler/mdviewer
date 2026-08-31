@@ -8,18 +8,35 @@ import AppKit
 /// until the recomputed state matches what was already there.
 @MainActor
 final class SourceHighlighter {
-    /// The scanner state each line *begins* in, or nil where it is not known.
+    /// Everything one line carries to the next.
+    ///
+    /// §5.2's scanner state, and — only while §6.5's marks are on — the
+    /// container stack the typography lexer needs. Both, because §5.2's
+    /// convergence rule is only sound if the comparison covers everything the
+    /// next line depends on: with the container stack outside it, toggling a
+    /// fence *inside a blockquote* would leave every mark below it stale.
+    struct Carried: Equatable {
+        var scan = LineScanner.ScanState()
+        var containers = RepairLexer.ContainerState()
+    }
+
+    /// The state each line *begins* in, or nil where it is not known.
     ///
     /// Optional rather than defaulted: a line spliced in by an edit has no
     /// state yet, and a default-valued placeholder is indistinguishable from a
     /// legitimately converged one — so the scan would stop at the first
     /// inserted line and leave the rest of the document stale.
-    private var states: [LineScanner.ScanState?] = []
+    private var states: [Carried?] = []
 
     /// §6.5's live marks, or nil when the toggle is off. Held here because the
     /// marks ride this pass — they need the same per-line entry state, without
     /// which a mark inside a fence would be misclassified as prose.
     var typographyRules: TypographyRules?
+
+    /// §6.5's ignore list, from the §9.1 record of whichever document this is.
+    /// It was hard-coded empty, so an occurrence the reader had explicitly
+    /// ignored went on being marked for the rest of the session.
+    var typographyIgnores: [IgnoredSubstitution] = []
     private var lineStarts: [Int] = []
     private var frontMatterEnd: Int?
 
@@ -74,7 +91,7 @@ final class SourceHighlighter {
         lineStarts = Self.lineStarts(in: text)
         modelLength = text.length
         states = Array(repeating: nil, count: lineStarts.count)
-        if !states.isEmpty { states[0] = LineScanner.ScanState() }
+        if !states.isEmpty { states[0] = Carried() }
         frontMatterEnd = Self.frontMatterClose(text, starts: lineStarts)
         pendingFrom = lineStarts.isEmpty ? nil : 0
         scan(from: 0, through: 0, stopAfter: lastVisibleLine(visible, in: text),
@@ -138,7 +155,7 @@ final class SourceHighlighter {
 
         lineStarts.replaceSubrange((anchor + 1)..<dropEnd, with: inserted)
         states.replaceSubrange((anchor + 1)..<dropEnd,
-                               with: Array(repeating: LineScanner.ScanState?.none,
+                               with: Array(repeating: Carried?.none,
                                            count: inserted.count))
         for index in (anchor + 1 + inserted.count)..<lineStarts.count {
             lineStarts[index] += delta
@@ -187,14 +204,14 @@ final class SourceHighlighter {
         linesScannedLastPass = 0
         if batching { storage.beginEditing() }
 
-        var carry = states[known] ?? LineScanner.ScanState()
+        var carry = states[known] ?? Carried()
         // Catching up costs the state machine, not the painter: those lines
         // are the settle pass's to draw, and a keystroke must not pay for how
         // far the last pass happened to get (§12).
         while known < first {
             states[known] = carry
-            _ = LineScanner.step(&carry, line: text.substring(with: lineRange(known, in: text)),
-                                 insideFrontMatter: frontMatterEnd.map { known < $0 } ?? false)
+            advance(&carry, line: text.substring(with: lineRange(known, in: text)),
+                    inFrontMatter: frontMatterEnd.map { known < $0 } ?? false)
             known += 1
         }
 
@@ -208,16 +225,15 @@ final class SourceHighlighter {
             states[line] = carry
             let range = lineRange(line, in: text)
             let body = text.substring(with: range)
-            let paragraphOpen = carry.paragraphOpen
-            let entry = LineScanner.step(&carry, line: body,
-                                         insideFrontMatter: frontMatterEnd.map { line < $0 } ?? false)
+            let paragraphOpen = carry.scan.paragraphOpen
+            let inFrontMatter = frontMatterEnd.map { line < $0 } ?? false
+            let entry = LineScanner.step(&carry.scan, line: body, insideFrontMatter: inFrontMatter)
             let tokens = MarkdownTokenizer.tokens(for: body, state: entry,
                                                   paragraphOpen: paragraphOpen)
             apply(tokens, body: range, extent: lineExtent(line, in: text), in: storage)
             if let typographyRules {
-                markTypography(body, entry: entry,
-                               inFrontMatter: frontMatterEnd.map { line < $0 } ?? false,
-                               rules: typographyRules, at: range, in: storage)
+                markTypography(body, container: &carry.containers, inFrontMatter: inFrontMatter,
+                               rules: typographyRules, at: range, in: storage, text: text)
             }
             // A setext underline turns the line above it into a heading, which
             // a line-local tokenizer cannot see when that line is scanned.
@@ -235,7 +251,7 @@ final class SourceHighlighter {
             // the next line is a setext underline, whose painting reaches back
             // to the line just painted.
             if next > lastEdited, let cached = states[next], cached == carry,
-               !(carry.paragraphOpen
+               !(carry.scan.paragraphOpen
                  && LineScanner.isSetextUnderline(text.substring(with: lineRange(next, in: text)))) {
                 converged = true
                 break
@@ -271,13 +287,32 @@ final class SourceHighlighter {
         if arming, pendingFrom != nil { scheduleSettle(storage) }
     }
 
+    /// Carries a line's state forward without painting it.
+    private func advance(_ carry: inout Carried, line: String, inFrontMatter: Bool) {
+        _ = LineScanner.step(&carry.scan, line: line, insideFrontMatter: inFrontMatter)
+        if typographyRules != nil {
+            RepairLexer.advance(&carry.containers, line: line, inFrontMatter: inFrontMatter)
+        }
+    }
+
     /// Repaints the paragraph line above a setext underline as the heading it
     /// turns out to be (§5.1).
+    ///
+    /// `apply` uses `setAttributes` — replace, not merge — so this wipes
+    /// whatever §6.5 painted on that line one iteration earlier, and the marks
+    /// on a setext title simply vanished. They are put back here, from the
+    /// title line's own carried state.
     private func repaintSetextTitle(above line: Int, in storage: NSTextStorage, text: NSString) {
         let body = lineRange(line - 1, in: text)
         let extent = lineExtent(line - 1, in: text)
-        apply(MarkdownTokenizer.setextTitleTokens(for: text.substring(with: body)),
+        let title = text.substring(with: body)
+        apply(MarkdownTokenizer.setextTitleTokens(for: title),
               body: body, extent: extent, in: storage)
+        guard let typographyRules else { return }
+        var container = states[line - 1]?.containers ?? RepairLexer.ContainerState()
+        markTypography(title, container: &container,
+                       inFrontMatter: frontMatterEnd.map { line - 1 < $0 } ?? false,
+                       rules: typographyRules, at: body, in: storage, text: text)
     }
 
     /// One `setAttributes` per run, over runs that partition the line.
@@ -335,15 +370,31 @@ final class SourceHighlighter {
     /// reader still needs to see that a quote is inside a code span while being
     /// told the tool would change it.
     private func markTypography(
-        _ body: String, entry: BlockState, inFrontMatter: Bool,
-        rules: TypographyRules, at range: NSRange, in storage: NSTextStorage
+        _ body: String, container: inout RepairLexer.ContainerState, inFrontMatter: Bool,
+        rules: TypographyRules, at range: NSRange, in storage: NSTextStorage, text: NSString
     ) {
-        for mark in LiveMarks.ranges(line: body, state: entry,
-                                     inFrontMatter: inFrontMatter, rules: rules) {
+        let marks = LiveMarks.ranges(
+            line: body, container: &container, inFrontMatter: inFrontMatter,
+            rules: rules, ignores: typographyIgnores,
+            neighbourhood: neighbourhood(of: range, in: text))
+        for mark in marks {
             let absolute = NSRange(location: range.location + mark.location, length: mark.length)
             guard NSMaxRange(absolute) <= storage.length else { continue }
             storage.addAttributes(LiveMarks.attributes, range: absolute)
         }
+    }
+
+    /// The text either side of a line, so §6.5's content-keyed ignores match
+    /// the keys the whole-document command computed. Built only when there is
+    /// an ignore to match: it is an allocation per line, and §12's keystroke
+    /// budget has no room for one nobody needs.
+    private func neighbourhood(of line: NSRange, in text: NSString) -> LiveMarks.Neighbourhood? {
+        guard !typographyIgnores.isEmpty else { return nil }
+        let lower = max(0, line.location - LiveMarks.context)
+        let upper = min(text.length, NSMaxRange(line) + LiveMarks.context)
+        let slice = text.substring(with: NSRange(location: lower, length: upper - lower))
+        return LiveMarks.Neighbourhood(units: Array(slice.utf16),
+                                       lineStart: line.location - lower)
     }
 
     /// Finishes off-screen lines in chunks, yielding between them.

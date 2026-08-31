@@ -21,6 +21,9 @@ public struct RootView: View {
             }
         }
         .frame(minWidth: 640, minHeight: 420)
+        // §6.5's live count, which doubles as the fix-all control. There was no
+        // toolbar at all, so neither existed.
+        .toolbar { ToolbarItem(placement: .primaryAction) { TypographyToolbarItem() } }
         // §4.3 and §8.5: the settings a tab caches are pushed from here, where
         // every open tab is in view, rather than from `DocumentPane`, which is
         // built only for the frontmost one. `onChange` fires on a *change*, so
@@ -105,6 +108,16 @@ struct DocumentPane: View {
         // the observable edit signal — nothing else here sees a keystroke.
         .onChange(of: revision, initial: true) { _, _ in
             workspace.persistence?.documentChanged(tab)
+            // §6.5's toolbar count. Off-main and debounced, so this is the same
+            // shape as the render above it rather than work on the keystroke.
+            tab.recountSuggestions(rules: settings.typographyRules,
+                                   ignores: TypographyActions.ignores(for: tab, in: settings))
+        }
+        // A rule the reader turned off changes what would be marked, and so
+        // what the toolbar is offering to fix.
+        .onChange(of: settings.typographyRules) { _, _ in
+            tab.recountSuggestions(rules: settings.typographyRules,
+                                   ignores: TypographyActions.ignores(for: tab, in: settings))
         }
         // §4.3: the structural settings are the only ones that re-render, and
         // they are pushed from `RootView`, where every tab is in view.

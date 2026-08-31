@@ -123,10 +123,20 @@ public final class Persistence {
         // created, adopting the overrides the tab held in memory; a Save As
         // takes the tab's record with it. Both are one upsert by path, so the
         // destination cannot end up with two records (§9.2).
-        tab.recordID = records.claim(
+        let claimed = records.claim(
             url: url, text: tab.document.text,
             overrides: tab.settingOverrides, preferring: tab.recordID
         ).id
+        tab.recordID = claimed
+        // §6.5's ignores raised before the record existed. `TabModel` has held
+        // them since M8 and nothing folded them in, so every ignore made in an
+        // untitled document was lost at the first save — the one moment the
+        // record it belongs in comes into being.
+        if !tab.pendingIgnores.isEmpty, var record = records.record(id: claimed) {
+            record.ignoredSubstitutions.append(contentsOf: tab.pendingIgnores)
+            records.upsert(record)
+            tab.pendingIgnores = []
+        }
         // The draft exists to survive a crash with unsaved work; a clean save
         // has none, and leaving it would offer to restore a stale copy of a
         // file that is already correct on disk.

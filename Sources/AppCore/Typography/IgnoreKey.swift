@@ -43,39 +43,68 @@ public enum IgnoreKey {
         let lower = max(0, index - radius * 4)
         let upper = min(units.count, index + radius * 4 + 1)
         var folded = ""
-        var target = folded.startIndex
+        var target: String.Index?
         var cursor = lower
         var pendingSpace = false
+
+        /// One gate in front of every advance, however many units it eats.
+        ///
+        /// `cursor == index` was tested only where the loop advanced by one, so
+        /// an occurrence anywhere but the *first* unit of a dash run was
+        /// skipped over and the key was taken from the start of the folded
+        /// text instead of from around the occurrence: on
+        /// `"…prefix here -- and a long suffix…"` the second hyphen keyed
+        /// `"a long prefix he"` where the first keyed the centred window.
+        /// Every ignore of a dash-run occurrence therefore matched the wrong
+        /// text, and `apply(apply(x)) != apply(x)` with a non-empty ignore
+        /// list — the one thing M8's done-when clause names (verified on
+        /// HEAD 7b79214).
+        func anchor(before next: Int) {
+            if target == nil, cursor <= index, index < next { target = folded.endIndex }
+        }
+
         while cursor < upper {
-            if cursor == index { target = folded.endIndex }
             let unit = units[cursor]
             if unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D {
+                anchor(before: cursor + 1)
                 pendingSpace = !folded.isEmpty
                 cursor += 1
                 continue
             }
             if pendingSpace { folded.append(" "); pendingSpace = false }
-            if cursor == index { target = folded.endIndex }
             if RepairLexer.isQuote(unit) {
+                anchor(before: cursor + 1)
                 folded.append(quoteSentinel)
                 cursor += 1
                 continue
             }
             if isDash(unit) {
-                while cursor < upper, isDash(units[cursor]) { cursor += 1 }
+                var next = cursor
+                while next < upper, isDash(units[next]) { next += 1 }
+                anchor(before: next)
                 folded.append(dashSentinel)
+                cursor = next
                 continue
             }
-            folded.unicodeScalars.append(
-                contentsOf: String(decoding: [unit], as: UTF16.self).unicodeScalars)
-            cursor += 1
+            // A surrogate pair is one character. Decoding the units one at a
+            // time made every astral scalar `U+FFFD U+FFFD`, so two unrelated
+            // emoji shared a key and ignoring one ignored the other.
+            var next = cursor + 1
+            if isHighSurrogate(unit), next < upper, isLowSurrogate(units[next]) { next += 1 }
+            anchor(before: next)
+            folded += String(decoding: units[cursor..<next], as: UTF16.self)
+            cursor = next
         }
-        let before = folded.index(target, offsetBy: -radius, limitedBy: folded.startIndex)
+        let centre = target ?? folded.endIndex
+        let before = folded.index(centre, offsetBy: -radius, limitedBy: folded.startIndex)
             ?? folded.startIndex
-        let after = folded.index(target, offsetBy: radius, limitedBy: folded.endIndex)
+        let after = folded.index(centre, offsetBy: radius, limitedBy: folded.endIndex)
             ?? folded.endIndex
         return String(folded[before..<after])
     }
+
+    static func isHighSurrogate(_ unit: UInt16) -> Bool { unit >= 0xD800 && unit <= 0xDBFF }
+    static func isLowSurrogate(_ unit: UInt16) -> Bool { unit >= 0xDC00 && unit <= 0xDFFF }
 
     static let quoteSentinel: Character = "\u{0001}"
     static let dashSentinel: Character = "\u{0002}"
@@ -115,9 +144,18 @@ public enum IgnoreKey {
     }
 
     /// Whether a stored ignore covers this occurrence.
+    ///
+    /// §9.1 records the character as well as the rule and the window, and it
+    /// has to be compared: the window folds every quote to one sentinel — which
+    /// is exactly what keeps it invariant under the tool's own output — so
+    /// without this an ignored `'` also silenced a `"` in the same position.
+    /// The occurrence an ignore covers is never rewritten, so its character is
+    /// stable across passes and comparing it cannot cost idempotence.
     public static func matches(
-        _ ignore: IgnoredSubstitution, rule: TypographyRule, in units: [UInt16], at index: Int
+        _ ignore: IgnoredSubstitution, rule: TypographyRule, character: String,
+        in units: [UInt16], at index: Int
     ) -> Bool {
-        ignore.rule == rule.rawValue && ignore.window == window(units, at: index)
+        ignore.rule == rule.rawValue && ignore.char == character
+            && ignore.window == window(units, at: index)
     }
 }
