@@ -545,6 +545,36 @@ struct PreviewExtensionsTests {
         Math.abs(document.querySelector('.margin-note').getBoundingClientRect().top
                - document.getElementById('fnref-a').getBoundingClientRect().top) < 60
         """))
+
+        // …and *every* note, not just the first. `aside.footnote` (0,1,1)
+        // out-specified the bare `.margin-note { position: absolute }` (0,1,0)
+        // that the clone also matches, so the notes computed to `position:
+        // relative` and the `top` written by `layoutMargin` displaced each one
+        // from its own place in the flow instead of from the host. With one
+        // note the two are indistinguishable, which is why this went unseen:
+        // measured with two, references at 34 and 204 put the notes at 43 and
+        // 253, and the error grows with every note above.
+        try await apply("""
+        First.[^a]
+
+        Filler one.
+
+        Filler two.
+
+        Filler three.
+
+        Second.[^b]
+
+        [^a]: The first note.
+        [^b]: The second note.
+        """, to: webView, footnotes: .margin)
+        #expect(try await query(webView, "document.querySelectorAll('#margin-notes .margin-note').length") == "2")
+        #expect(try await isTrue(webView, """
+        Array.from(document.querySelectorAll('#margin-notes .margin-note')).every((note, index) =>
+          Math.abs(note.getBoundingClientRect().top
+                 - document.querySelectorAll('#content [data-footnote-ref]')[index]
+                     .getBoundingClientRect().top) < 20)
+        """), "a note drifted away from the reference it belongs to")
     }
 
     /// SPEC 3.5: the threshold is the pane's width, and a degraded mode says so

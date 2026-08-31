@@ -355,8 +355,12 @@ final class HTMLRenderer {
             "<a href=\"\(escape(Self.assetURL(destination)))\"\(title.map { " title=\"\(escape($0))\"" } ?? "")>\(render(label))</a>"
         case .image(let source, let title, let alt):
             "<img src=\"\(escape(Self.assetURL(source)))\" alt=\"\(escape(plainText(alt)))\"\(title.map { " title=\"\(escape($0))\"" } ?? "")>"
-        case .wikiLink(let target, let label, let resolved):
-            "<a class=\"wikilink\(resolved ? "" : " broken")\" data-target=\"\(escape(target))\">\(escape(label ?? target))</a>"
+        case .wikiLink(let target, let label, let path):
+            // `data-target-path` is where the target actually resolved, which
+            // is what §10's export builds its href from. `data-target` stays as
+            // the target the author wrote, because that is what §4.4's
+            // "unresolved — offer to create it" needs to name the new file.
+            "<a class=\"wikilink\(path == nil ? " broken" : "")\"\(path.map { " data-target-path=\"\(escape($0))\"" } ?? "") data-target=\"\(escape(target))\">\(escape(label ?? target))</a>"
         case .footnoteReference(let id, let number, let occurrence):
             // One id per *occurrence* (§3.5): two references sharing `fnref-a`
             // is invalid HTML, and the back-link from the second one lands on

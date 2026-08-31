@@ -16,7 +16,12 @@ public enum ExportActions {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.html]
         panel.nameFieldStringValue = suggestedName(for: tab)
-        // §8.5's default export folder, when the reader has chosen one.
+        // §8.5's default export folder, when the reader has chosen one. It is
+        // *only* the reader's: this used to be overwritten with the containing
+        // folder after every successful export, so a folder chosen in Settings
+        // survived exactly one export somewhere else. With nothing chosen the
+        // panel opens beside the document, which is a better guess than
+        // wherever the last unrelated export went.
         let directory = settings.string("app.exportDirectory")
         if !directory.isEmpty {
             panel.directoryURL = URL(fileURLWithPath: (directory as NSString).expandingTildeInPath)
@@ -25,17 +30,16 @@ public enum ExportActions {
         }
         guard await present(panel) == .OK, let destination = panel.url else { return }
 
-        guard let result = await Exporter().export(tab, settings: settings) else {
-            workspace.report("Could not render \(tab.fileName) for export.")
+        let exporter = Exporter()
+        guard let result = await exporter.export(tab, settings: settings) else {
+            // The exporter's own reason when it has one — §10's invariant
+            // refuses to write a file with an app-only URL left in it, and
+            // "could not render" would not tell the reader what to fix.
+            workspace.report(exporter.failure ?? "Could not render \(tab.fileName) for export.")
             return
         }
         do {
             try Data(result.html.utf8).write(to: destination, options: .atomic)
-            // Remembered for next time, which is what makes the setting worth
-            // having: an export folder chosen once should not be chosen again.
-            settings.set("app.exportDirectory",
-                         .text(destination.deletingLastPathComponent().path),
-                         scope: .global, for: nil)
         } catch {
             workspace.report(error.localizedDescription)
         }
@@ -46,8 +50,10 @@ public enum ExportActions {
     /// plain text so one that does not still receives something legible.
     public static func copyAsHTML(_ tab: TabModel, settings: SettingsStore, in workspace: Workspace) {
         Task {
-            guard let result = await Exporter().export(tab, settings: settings) else {
-                workspace.report("Could not render \(tab.fileName) for copying.")
+            let exporter = Exporter()
+            guard let result = await exporter.export(tab, settings: settings) else {
+                workspace.report(exporter.failure
+                    ?? "Could not render \(tab.fileName) for copying.")
                 return
             }
             let pasteboard = NSPasteboard.general
@@ -62,8 +68,10 @@ public enum ExportActions {
     /// looking at. Save as PDF is a button in that panel, not a separate route.
     public static func print(_ tab: TabModel, settings: SettingsStore, in workspace: Workspace) {
         Task {
-            guard let result = await Exporter().export(tab, settings: settings) else {
-                workspace.report("Could not render \(tab.fileName) for printing.")
+            let exporter = Exporter()
+            guard let result = await exporter.export(tab, settings: settings) else {
+                workspace.report(exporter.failure
+                    ?? "Could not render \(tab.fileName) for printing.")
                 return
             }
             let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: Exporter.renderWidth, height: 1400))

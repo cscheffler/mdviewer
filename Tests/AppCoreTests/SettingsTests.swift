@@ -578,6 +578,27 @@ struct ResolvedSettingsTests {
         #expect(settings.tabSettings(for: workspace.tabs) != before)
     }
 
+    /// §8.5's default export folder. It was marked `unavailable: "Export ships
+    /// with M7."` — so the milestone that shipped the export left the reader
+    /// looking at a permanently greyed-out field naming the milestone that had
+    /// just shipped, while the app rewrote that same preference behind their
+    /// back after every export.
+    @Test("The default export folder is a setting the reader can actually set")
+    func exportFolderIsSettable() throws {
+        let definition = try #require(SettingsCatalogue.byKey["app.exportDirectory"])
+        #expect(definition.unavailable == nil,
+                "the field is greyed out: \(definition.unavailable ?? "")")
+
+        let settings = SettingsStore()
+        settings.set("app.exportDirectory", .text("~/Documents/Exports"), scope: .global, for: nil)
+        #expect(settings.string("app.exportDirectory") == "~/Documents/Exports")
+        // …and nothing marked unavailable claims a milestone that has shipped.
+        for definition in SettingsCatalogue.all {
+            #expect(definition.unavailable?.contains("M7") != true,
+                    "\(definition.key) still defers to a shipped milestone")
+        }
+    }
+
     @Test("Every setting the window can present has a definition behind it")
     func catalogueIsWellFormed() {
         #expect(SettingsCatalogue.all.count == SettingsCatalogue.byKey.count, "duplicate key")

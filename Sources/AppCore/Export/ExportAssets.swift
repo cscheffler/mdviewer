@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 /// The bundled files §10 inlines, and the rewriting each needs on the way in.
@@ -54,14 +55,51 @@ enum ExportAssets {
         return out + rest
     }
 
-    /// A local image as a `data:` URI. Remote images are left alone by default
-    /// (§10) — inlining them silently would turn an export into a network
-    /// fetch the reader never asked for.
-    static func dataURI(for url: URL) -> String? {
+    /// An image on its way into an export: the `data:` URI that carries its
+    /// bytes, and whether those bytes are actually an image.
+    struct Embedded {
+        var uri: String
+        /// False when the bytes are there but nothing can draw them. §4.1's
+        /// marker then travels with the export, because the reader's browser
+        /// will fail on the same bytes and a broken image with no explanation
+        /// is worse than one with.
+        var decodable: Bool
+    }
+
+    /// An image as a `data:` URI, with a verdict on its bytes. Called for a
+    /// local file always, and for a remote one only when the reader asked for
+    /// it: §10 leaves remote images as URLs by default, because inlining them
+    /// silently would turn an export into a network fetch nobody asked for.
+    ///
+    /// **Decodability is decided here, not in the page.** The offscreen render
+    /// marks an image it could not load from an async `error` event, and the
+    /// export deliberately does not wait for the page's image loads
+    /// (`Exporter.export`), so that event has not fired when the DOM is
+    /// snapshotted: a genuinely corrupt file used to export unmarked. Swift is
+    /// already holding the bytes one line above, so it answers the question
+    /// itself and the answer no longer depends on a race.
+    static func embed(_ url: URL) -> Embedded? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
             ?? "application/octet-stream"
-        return "data:\(type);base64,\(data.base64EncodedString())"
+        return Embedded(uri: "data:\(type);base64,\(data.base64EncodedString())",
+                        decodable: decodes(data, type: type))
+    }
+
+    /// Whether ImageIO can make sense of these bytes.
+    ///
+    /// The check is the *properties* of frame 0, not a full decode: a corrupt
+    /// file yields an empty dictionary, while a whole-image decode of a large
+    /// photograph would cost far more than the read did. SVG is exempt —
+    /// ImageIO does not read it at all and would call every valid SVG broken,
+    /// while WebKit renders one from a `data:` URI perfectly well.
+    private static func decodes(_ data: Data, type: String) -> Bool {
+        if type == "image/svg+xml" { return true }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                as? [CFString: Any]
+        else { return false }
+        return properties[kCGImagePropertyPixelWidth] != nil
     }
 
     /// §10's highlight theme, matching the resolved page appearance. Under

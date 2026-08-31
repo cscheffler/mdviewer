@@ -74,7 +74,11 @@ public indirect enum Inline: Sendable, Equatable {
     case code(String)
     case link(destination: String, title: String?, label: [Inline])
     case image(source: String, title: String?, alt: [Inline])
-    case wikiLink(target: String, label: String?, resolved: Bool)
+    /// `path` is where the target resolved, relative to the linking document
+    /// (§4.4) — nil when nothing resolved, which is also what makes the link
+    /// `broken`. The target as *written* is not enough: `[[Deep]]` may name
+    /// `notes/Deep.md`, and §10's export has to emit an href that finds it.
+    case wikiLink(target: String, label: String?, path: String?)
     /// `occurrence` numbers the references to one note from 1, so each gets
     /// its own `fnref-…` id and its own back-link (§3.5). Two references
     /// sharing one id is invalid HTML, and the back-link from the second one

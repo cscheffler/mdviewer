@@ -145,9 +145,17 @@ public final class VaultIndex: @unchecked Sendable {
 
     /// A `Sendable` snapshot the render pipeline can carry across actors: the
     /// pipeline is `nonisolated` and must not reach back into this class.
+    ///
+    /// The path it answers with is relative to `directory` — the linking
+    /// document's own folder — which is the base §4.4's exported href resolves
+    /// against. An untitled document (§9.6) has no folder, so its links are
+    /// written relative to the vault root instead; nothing can be relative to a
+    /// document that is not anywhere yet.
     public func resolver(relativeTo directory: URL?) -> WikiResolver {
         WikiResolver { [weak self] target in
-            self?.resolve(target, relativeTo: directory) != nil
+            guard let self, let found = self.resolve(target, relativeTo: directory) else { return nil }
+            guard let base = directory ?? self.vaultRoot else { return found.lastPathComponent }
+            return WikiResolver.relativePath(of: found, from: base)
         }
     }
 
@@ -192,16 +200,46 @@ public final class VaultIndex: @unchecked Sendable {
     }
 }
 
-/// Whether a `[[Target]]` names something that exists. A closure rather than
-/// the index itself, because `MarkdownPipeline.render` is `nonisolated` and
-/// runs off the main actor (§3.6).
+/// Where a `[[Target]]` points — the target file's path *relative to the
+/// document doing the linking*, or nil when nothing resolves. A closure rather
+/// than the index itself, because `MarkdownPipeline.render` is `nonisolated`
+/// and runs off the main actor (§3.6).
+///
+/// The path, not just a `Bool`: §4.4's export emits "a relative `href` to the
+/// **target's path**", and `[[Deep]]` may name `notes/Deep.md`. Answering only
+/// "yes, that exists" made the export build the href from the target as
+/// *written*, so `[[Deep]]` and `[[notes/Deep]]` — the same file — exported two
+/// different hrefs and at most one of them could be right.
 public struct WikiResolver: Sendable {
-    public let exists: @Sendable (String) -> Bool
+    public let path: @Sendable (String) -> String?
 
-    public init(exists: @escaping @Sendable (String) -> Bool) {
-        self.exists = exists
+    public init(path: @escaping @Sendable (String) -> String?) {
+        self.path = path
     }
 
+    /// Whether the target names something at all — §3.4's `broken` class.
+    public func exists(_ target: String) -> Bool { path(target) != nil }
+
     /// The state before M6: nothing resolves, so every wiki-link renders broken.
-    public static let none = WikiResolver { _ in false }
+    public static let none = WikiResolver { _ in nil }
+
+    /// `target`'s path written relative to `base`, with `..` where it has to
+    /// climb. §4.4 assumes "a linked set is exported together", so the href
+    /// that survives the export is the one *between the two documents*, not one
+    /// relative to the vault root: a note in `journal/` linking out to
+    /// `refs/Book.md` needs `../refs/Book.html`, and a vault-relative
+    /// `refs/Book.html` would resolve to `journal/refs/Book.html`.
+    ///
+    /// Symlinks are resolved on both sides before comparing, for §4.1's reason:
+    /// `standardizedFileURL` folds `..` lexically but follows no link, so two
+    /// paths naming the same file through different links would otherwise share
+    /// no prefix and the result would climb all the way to the volume root.
+    static func relativePath(of target: URL, from base: URL) -> String {
+        let to = target.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let from = base.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        var shared = 0
+        while shared < to.count, shared < from.count, to[shared] == from[shared] { shared += 1 }
+        let up = Array(repeating: "..", count: from.count - shared)
+        return (up + to[shared...]).joined(separator: "/")
+    }
 }

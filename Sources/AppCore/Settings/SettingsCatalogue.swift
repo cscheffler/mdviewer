@@ -344,6 +344,6 @@ public enum SettingsCatalogue {
               note: "Wiki-links resolve beneath this (§9.4)."),
         .init("app.restoreTabs", .application, "Restore Tabs on Launch", .flag(true), .local),
         .init("app.exportDirectory", .application, "Default Export Folder", .text(""), .local,
-              unavailable: "Export ships with M7."),
+              note: "Where §10's export opens its save panel; empty means the document's own folder."),
     ]
 }

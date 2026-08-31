@@ -397,7 +397,14 @@ body[data-footnotes="margin"] #content aside.footnote { display: none; }
    padding has to leave a readable text column in a pane that is half a laptop
    window, not half a desk display (§3.5). */
 #margin-notes { position: absolute; top: 0; right: 0; width: var(--footnote-margin-width, 13rem); }
-.margin-note {
+/* `aside.footnote` (0,1,1) out-specifies a bare `.margin-note` (0,1,0) and the
+   clone carries both classes, so this used to compute to `position: relative`
+   and the `top` the bridge writes became a displacement from each note's own
+   flow position rather than an offset from the host. Measured with two notes
+   at 1200 px: references at 34 and 204, notes rendered at 43 and 253 — the
+   error is cumulative, so the further down a document a note is cited the
+   further from its reference it sits. */
+aside.footnote.margin-note {
   position: absolute;
   right: 1.25rem;
   width: calc(var(--footnote-margin-width, 13rem) - 1.25rem);
@@ -458,8 +465,25 @@ body[data-footnote-degraded="1"] #content::after {
     font-size: 0.85em;
     word-break: break-all;
   }
-  .callout details:not([open]) > *:not(summary) { display: revert; }
+  /* A collapsed callout (§8.3's default-collapsed setting, or a `> [!NOTE]-`)
+     hides its body through the UA's details-content slot, not through the
+     children's `display` — so the `display: revert` this used to say changed
+     nothing, and every collapsed body was simply missing from the printed
+     page. Measured on review through a real `printOperation` to PDF: the body
+     was absent with that rule and absent without it, and present only once the
+     hiding mechanism itself was targeted. The suite checks it by rewriting
+     `@media print` to `@media screen` and asking `checkVisibility()`, which
+     reproduces the same before-and-after. */
+  .callout details:not([open])::details-content { content-visibility: visible; }
   #margin-notes { position: static; width: auto; }
-  .margin-note { position: static; width: auto; margin: 0.6em 0; }
+  /* `aside.footnote` (0,1,1) out-specifies a bare `.margin-note` (0,1,0), and
+     the clone carries both classes — so the old `.margin-note { position:
+     static }` lost the cascade while its `width` took effect, and the notes
+     kept the absolute `top` the script had measured for the screen. Measured:
+     four notes stranded at document offsets 1015–2097 in a document whose
+     content ended at 907, i.e. a run of near-blank pages with one orphaned
+     note each. Static positioning also makes the script's inline `top` inert,
+     which is why there is nothing to clear on `beforeprint`. */
+  aside.footnote.margin-note { position: static; width: auto; margin: 0.6em 0; }
   body[data-footnotes="margin"] { padding-right: 0; }
 }

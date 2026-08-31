@@ -790,6 +790,30 @@
       return true;
     },
 
+    // §10, first half: every URL the rendered document holds, read off the DOM
+    // so the values are the *decoded* ones. Swift used to scan the emitted
+    // markup for `src="` instead, which yields `mdviewer://doc/a&amp;b.png`
+    // while `getAttribute("src")` yields `mdviewer://doc/a&b.png` — the two
+    // sides could never agree, and every filename containing `&`, `<`, `>` or
+    // `"` silently exported as a dead custom-scheme URL. Swift resolves these
+    // and hands the map straight back to `exportSnapshot`, so its keys are by
+    // construction the strings the lookups below will use.
+    exportURLs() {
+      const root = content();
+      const attribute = (selector, name) =>
+        Array.from(root.querySelectorAll(selector))
+          .map((el) => el.getAttribute(name))
+          .filter((value) => value);
+      return {
+        images: attribute("img[src]", "src"),
+        links: attribute("a[href]", "href"),
+        // Where each wiki-link's target actually resolved (§4.4). Built from
+        // the resolved path rather than the target as written, which named the
+        // same file two different ways for `[[Deep]]` and `[[notes/Deep]]`.
+        wiki: attribute("a.wikilink[data-target-path]", "data-target-path"),
+      };
+    },
+
     // §10: what the exporter serialises. The page is deliberately left in
     // `afterBlock` while this runs, because that is the *pre-hoist* DOM —
     // §3.5's asides can only move outward, so a serialised post-hoist document
@@ -800,38 +824,66 @@
       // rewrites below are destructive and this entry point shares its file
       // with the live preview.
       const root = content().cloneNode(true);
+      const maps = replacements || {};
+      const embedded = maps.images || {};
+      const unresolved = maps.unresolved || {};
+      const links = maps.links || {};
+      const wiki = maps.wiki || {};
+
       // §10 embeds local images. Swift reads them from disk and passes them in
       // here, so the src is rewritten on the *element* rather than by patching
       // the serialised string — attribute quoting and escaping are the DOM's
       // problem, not a regular expression's.
-      //
-      // §4.1's "not found" marker is deliberately left alone. It records that
-      // this page could not decode the file, and the exported document carries
-      // the same bytes, so the reader's browser will not manage it either — an
-      // export that quietly dropped the explanation would show a broken image
-      // with nothing to say why. Verified against a PNG with corrupt chunk
-      // CRCs: marked here, and equally unloadable from the data URI.
-      const embedded = replacements || {};
       for (const img of Array.from(root.querySelectorAll("img"))) {
         const source = img.getAttribute("src");
-        if (!source || !(source in embedded)) continue;
-        img.setAttribute("src", embedded[source]);
+        if (!source) continue;
+        // §4.1's marker records what *this* page made of the image, and this
+        // page is not the reader's browser: the export CSP is `img-src
+        // mdviewer: data:`, so every remote image failed here and shipped
+        // pre-labelled "Image not found" to a reader for whom it loads
+        // perfectly. Swift decides instead — it is holding the bytes — so the
+        // offscreen render's verdict is scrubbed and only its own is applied.
+        // A title the author wrote is already gone at this point: the error
+        // listener overwrote it in the live DOM before the clone was taken.
+        if (img.dataset.unresolved) {
+          delete img.dataset.unresolved;
+          img.classList.remove("unresolved");
+          img.removeAttribute("title");
+        }
+        if (source in embedded) img.setAttribute("src", embedded[source]);
+        if (source in unresolved) {
+          img.dataset.unresolved = "1";
+          img.classList.add("unresolved");
+          img.title = unresolved[source];
+        }
       }
+
+      // §3.4 rewrites every relative destination to `mdviewer://doc/…`, link as
+      // well as image, and that scheme resolves nowhere outside this app: an
+      // ordinary `[see other](other.md)` used to export as a link the reader's
+      // browser could not follow at all.
+      for (const link of Array.from(root.querySelectorAll("a[href]"))) {
+        const href = link.getAttribute("href");
+        if (href in links) link.setAttribute("href", links[href]);
+      }
+
       // §10: a wiki-link becomes a relative href with `.md` rewritten to
       // `.html`; an unresolved one becomes a `<span>`, never a dead link the
       // reader can click into nothing.
       for (const link of Array.from(root.querySelectorAll("a.wikilink"))) {
-        const target = link.getAttribute("data-target") || "";
         if (link.classList.contains("broken")) {
           const span = document.createElement("span");
           span.className = link.className;
           span.textContent = link.textContent;
           link.replaceWith(span);
-        } else {
-          link.setAttribute("href", target.replace(/\.md$/i, "") + ".html");
-          link.removeAttribute("data-target");
+          continue;
         }
+        const path = link.getAttribute("data-target-path");
+        if (path in wiki) link.setAttribute("href", wiki[path]);
+        link.removeAttribute("data-target");
+        link.removeAttribute("data-target-path");
       }
+
       return {
         content: root.innerHTML,
         // Each decides whether a dependency is worth shipping: KaTeX's fonts
@@ -839,11 +891,14 @@
         hasMath: !!root.querySelector(".math-inline, .math-display"),
         hasCode: !!root.querySelector("pre code"),
         hasFootnotes: !!root.querySelector("aside.footnote"),
-        hasCallouts: !!root.querySelector(".callout details"),
-        title: document.title || "",
-        // Resolved against the document directory by the scheme handler, so
-        // Swift has to map them back to files to inline them.
-        images: Array.from(root.querySelectorAll("img")).map((img) => img.getAttribute("src")),
+        // §10's invariant, counted here rather than by searching the serialised
+        // string: an app-only URL left in a `src` or an `href` is a reference
+        // the reader can never resolve, and a `mdviewer://file/…` one carries
+        // the author's home directory into a document they are mailing. Asking
+        // the DOM keeps a document that merely *writes about* the scheme —
+        // this project's own spec does — from being called a failure.
+        stragglers: Array.from(root.querySelectorAll('[src^="mdviewer:"], [href^="mdviewer:"]'))
+          .map((el) => el.getAttribute("src") || el.getAttribute("href")),
       };
     },
 

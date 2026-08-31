@@ -330,7 +330,7 @@ struct Lowering {
             return .mathInline(tex: span.payload)
         case .wikiLink:
             return .wikiLink(target: span.payload, label: span.label,
-                             resolved: wiki.exists(span.payload))
+                             path: wiki.path(span.payload))
         case .footnoteReference:
             let id = span.payload
             guard definitions.contains(where: { $0.id == id }) else {
