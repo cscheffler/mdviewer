@@ -17,9 +17,22 @@ enum SourceTheme {
         NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             let base = isDark ? dark : light
-            guard NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast else { return base }
+            guard shouldHeighten() else { return base }
             return heighten(base, onDark: isDark)
         }
+    }
+
+    /// The Increase Contrast flag, behind a hook rather than read inline.
+    ///
+    /// `heighten` was covered; the *call site* was not. Deleting this guard
+    /// left the whole suite green and `heighten` dead code, because the only
+    /// way to reach the branch was to turn the setting on for the whole
+    /// machine — which a test must not do. Read through a closure, a test can
+    /// pin it (see `AppearanceTests.increaseContrastReachesThePalette`) and the
+    /// app keeps reading the real flag *inside* the provider, so it still
+    /// re-resolves when the reader changes it with no redraw hook in the path.
+    static var shouldHeighten: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     }
 
     /// Pushes a token colour away from the background it sits on. The hue is
@@ -69,12 +82,21 @@ enum SourceTheme {
     static let hardBreak  = dynamic(light: #colorLiteral(red: 0.72, green: 0.38, blue: 0.03, alpha: 1).withAlphaComponent(0.25),
                                     dark: #colorLiteral(red: 0.96, green: 0.71, blue: 0.35, alpha: 1).withAlphaComponent(0.3))
 
+    /// The five callout accents, shared with the preview: `base.css` names the
+    /// same ten values through `light-dark()`, so the two panes cannot disagree
+    /// about what "warning" looks like (§11).
+    ///
+    /// Warning and tip were darkened on the light side at the M9 review. Both
+    /// cleared this pane's own 3:1 floor (§5.1) but not WCAG's 4.5:1 for the
+    /// preview's callout titles, which are 16px/600 — below the large-text
+    /// threshold. Measured over each callout's 7%-tinted background:
+    /// warning 3.81 → 4.84, tip 4.43 → 4.89.
     static func accent(_ kind: CalloutKind) -> NSColor {
         switch kind {
         case .note:      dynamic(light: #colorLiteral(red: 0.13, green: 0.36, blue: 0.78, alpha: 1), dark: #colorLiteral(red: 0.50, green: 0.71, blue: 1.00, alpha: 1))
-        case .tip:       dynamic(light: #colorLiteral(red: 0.06, green: 0.51, blue: 0.31, alpha: 1), dark: #colorLiteral(red: 0.40, green: 0.85, blue: 0.62, alpha: 1))
+        case .tip:       dynamic(light: #colorLiteral(red: 0.055, green: 0.478, blue: 0.290, alpha: 1), dark: #colorLiteral(red: 0.40, green: 0.85, blue: 0.62, alpha: 1))
         case .important: dynamic(light: #colorLiteral(red: 0.44, green: 0.22, blue: 0.70, alpha: 1), dark: #colorLiteral(red: 0.78, green: 0.62, blue: 1.00, alpha: 1))
-        case .warning:   dynamic(light: #colorLiteral(red: 0.65, green: 0.45, blue: 0.02, alpha: 1), dark: #colorLiteral(red: 0.95, green: 0.76, blue: 0.30, alpha: 1))
+        case .warning:   dynamic(light: #colorLiteral(red: 0.561, green: 0.388, blue: 0.00, alpha: 1), dark: #colorLiteral(red: 0.95, green: 0.76, blue: 0.30, alpha: 1))
         case .caution:   dynamic(light: #colorLiteral(red: 0.71, green: 0.09, blue: 0.15, alpha: 1), dark: #colorLiteral(red: 1.00, green: 0.55, blue: 0.55, alpha: 1))
         }
     }

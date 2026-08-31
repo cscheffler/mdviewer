@@ -674,11 +674,28 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
         textView.isIncrementalSearchingEnabled = true
         textView.allowsUndo = true
         textView.isEditable = true
-        textView.font = Editor.baseFont
+        // What an empty buffer types with — set as *typing* attributes, never
+        // through `textView.font` / `.textColor`.
+        //
+        // Those two are `NSText` whole-storage setters: each writes its
+        // attribute across every character of the bound storage, and the
+        // document's storage arrives already highlighted, because the
+        // line-state cache and its attributes live on the document (§2.4).
+        // Using them here repainted the whole buffer plain black regular
+        // monospace, and `bind(to:selection:)` declined to repair it because
+        // `needsFullPass` is false for a storage whose text has not changed.
+        // Reproduced in the running app: View ▸ Rendered Only then View ▸ Split
+        // drops and rebuilds the pane, so `makeNSView` builds a *second*
+        // `Editor` over the same document — and every colour and font trait in
+        // §5.1's palette was gone for the rest of the document's session, with
+        // the code-span *backgrounds* left behind, which is the signature of
+        // these setters rather than of `applyBaseAttributes`. Setting the
+        // defaults before the attach is not an option either: under TextKit 2
+        // `layoutManager.textContainer = container` has already taken the
+        // container off the text view's own storage, so there is no throwaway
+        // buffer to write to and `textView.font` throws on the nil storage.
+        textView.typingAttributes = Editor.baseAttributes
         textView.defaultParagraphStyle = Editor.baseParagraph
-        // The view's own defaults, which is what an empty buffer types with —
-        // `applyBaseAttributes` covers the characters already in the storage.
-        textView.textColor = .textColor
         textView.backgroundColor = .textBackgroundColor
         textView.drawsBackground = true
         textView.textContainerInset = NSSize(width: 8, height: 10)

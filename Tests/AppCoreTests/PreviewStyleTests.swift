@@ -28,6 +28,17 @@ struct PreviewStyleTests {
         case contains(String)
         case colour(String)
         case px(Double)
+        /// A used value that is *at least* this many CSS pixels.
+        ///
+        /// For a border width, `.px` is the wrong question: WebKit snaps a used
+        /// border width to whole device pixels, so `1.5px` computes to `1.5px`
+        /// on a Retina display and to `1px` on a 1x one. This machine has both
+        /// attached, and an offscreen `WKWebView` picks up whichever screen the
+        /// process is associated with — so the exact assertion passed or failed
+        /// depending on what else had run in the same process, a result the
+        /// project's own done-gate cannot see. The *declared* width is asserted
+        /// exactly, on the custom property, alongside this.
+        case atLeastPx(Double)
         /// Multiples of the probed element's *own* font size.
         case em(Double)
         case rem(Double)
@@ -40,6 +51,7 @@ struct PreviewStyleTests {
             case .contains: "contains"
             case .colour: "colour"
             case .px: "px"
+            case .atLeastPx: "atLeastPx"
             case .em: "em"
             case .rem: "rem"
             case .number: "number"
@@ -49,7 +61,7 @@ struct PreviewStyleTests {
         var argument: Any {
             switch self {
             case .exact(let s), .not(let s), .contains(let s), .colour(let s): s
-            case .px(let n), .em(let n), .rem(let n), .number(let n): n
+            case .px(let n), .atLeastPx(let n), .em(let n), .rem(let n), .number(let n): n
             }
         }
     }
@@ -256,10 +268,16 @@ struct PreviewStyleTests {
                   [.init("#content ul:not(.tight) > li", "color", .colour(red), pseudo: "::marker")]),
             .init("lists.markerGap", .number(2),
                   [.init("li.task input", "margin-right", .em(2))]),
+            // The declared width is asserted exactly, on the custom property
+            // that carries it; the *used* width only that a border is drawn at
+            // all, because 1.5px snaps to 1px on a 1x display (see `.atLeastPx`).
+            // With the setting off the property is absent and `border: none`
+            // computes to 0, so the pair still tells on from off.
             .init("lists.checkbox", .choice("square"),
                   [.init("li.task input", "-webkit-appearance", .exact("none")),
                    .init("li.task input", "width", .em(0.95)),
-                   .init("li.task input", "border-top-width", .px(1.5)),
+                   .init("li.task input", "--task-checkbox-border", .contains("1.5px solid")),
+                   .init("li.task input", "border-top-width", .atLeastPx(1)),
                    .init("li.task input:checked", "content", .contains("✓"), pseudo: "::after")]),
 
             // ── Tables ────────────────────────────────────────────────────
@@ -522,6 +540,8 @@ struct PreviewStyleTests {
           break;
         }
         case "px":     want = c.arg + "px"; ok = Math.abs(parseFloat(got) - c.arg) < 0.06; break;
+        case "atLeastPx": want = "at least " + c.arg + "px";
+                       ok = parseFloat(got) >= c.arg - 0.001; break;
         case "em":     want = (c.arg * font) + "px (" + c.arg + "em)";
                        ok = Math.abs(parseFloat(got) - c.arg * font) < 0.06; break;
         case "rem":    want = (c.arg * rootFont) + "px (" + c.arg + "rem)";

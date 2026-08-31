@@ -130,7 +130,11 @@
           katex.render(tex, el, {
             displayMode: el.classList.contains("math-display"),
             throwOnError: false,
-            errorColor: "#c2410c",
+            // Driven from the stylesheet's own property rather than a second
+            // copy of the hex: KaTeX writes this into an inline `style`, which
+            // out-specifies `.katex-error`, so a literal here would have been
+            // the one error colour that never followed the appearance (§11).
+            errorColor: "var(--error-colour)",
           });
         } catch (error) {
           el.classList.add("math-error");
@@ -641,7 +645,28 @@
   // scroll event this caused has been delivered.
   let programmatic = 0;
 
+  // …and where we last put the page, because that frame may never come.
+  //
+  // `release` is deferred by `soon`, whose fallback timer is the only half of
+  // it that runs in a web view that is not being composited — and on a loaded
+  // machine the scroll event our own scroll caused can be delivered *after*
+  // that timer. The counter is back at zero by then, so the page reports a
+  // scroll it made itself, `shouldDrive` falls through to the idle clock and
+  // the preview takes the wheel: the exact drift the counter exists to stop.
+  // Measured at db78127, where this line did not exist: full `swift test` runs
+  // failed on `reAnchoringDoesNotSeizeTheWheel` three times in four, always
+  // with a single report carrying `user: 0` at the offset the re-anchor had
+  // just moved to. Removing this line again and running under matched load —
+  // two other copies of the suite alongside — reproduces it two runs in four,
+  // against four clean runs with it.
+  //
+  // A position is not a clock. A scroll that lands exactly where we last put
+  // the page is ours however long it took to arrive; the reader's lands
+  // somewhere else, and clears this besides (`noteUserInput`).
+  let ourOffset = null;
+
   function release() {
+    ourOffset = window.scrollY;
     soon(() => { programmatic = Math.max(0, programmatic - 1); }, 120);
   }
 
@@ -701,8 +726,10 @@
 
   function noteUserInput() {
     lastUserInput = performance.now();
-    // Their scroll is theirs; stop re-asserting ours over it.
+    // Their scroll is theirs; stop re-asserting ours over it, and stop
+    // treating our last resting offset as an excuse to swallow a report.
     heldLine = null;
+    ourOffset = null;
   }
 
   for (const name of ["wheel", "keydown", "mousedown", "touchstart", "pointerdown"]) {
@@ -711,6 +738,7 @@
 
   window.addEventListener("scroll", () => {
     if (programmatic > 0) return;
+    if (ourOffset !== null && Math.abs(window.scrollY - ourOffset) < 1) return;
     const line = lineAtOffset(window.scrollY, knotList());
     if (line === null) return;
     const max = scrollMax();

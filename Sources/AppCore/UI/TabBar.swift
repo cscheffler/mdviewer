@@ -23,6 +23,7 @@ struct TabBar: View {
                     }
                     .buttonStyle(.plain)
                     .help("New Document (⌘N)")
+                    .accessibilityLabel("New Document")
                     Spacer(minLength: 0)
                 }
             }
@@ -49,6 +50,28 @@ struct TabBar: View {
     }
 }
 
+/// What VoiceOver hears in the tab strip (§9.3, §11).
+///
+/// Every signal the strip carries is drawn rather than said: the dot means
+/// unsaved, the strikethrough means the file behind the tab is gone, the tint
+/// means selected, and the close control is a filled circle with no text in it
+/// at all. In the running app's accessibility tree the chips were bare
+/// `AXStaticText` and the close buttons had neither `AXTitle` nor
+/// `AXDescription`, so none of it reached a reader who cannot see the strip.
+enum TabAccessibility {
+    /// The label may be front matter's title rather than the file's name
+    /// (§3.4), so both are said when they differ.
+    static func label(title: String, fileName: String,
+                      isDirty: Bool, isDetached: Bool) -> String {
+        var out = title == fileName ? title : "\(title), \(fileName)"
+        if isDirty { out += ", unsaved changes" }
+        if isDetached { out += ", file missing" }
+        return out
+    }
+
+    static func closeLabel(title: String) -> String { "Close \(title)" }
+}
+
 private struct TabChip: View {
     @Environment(Workspace.self) private var workspace
     let tab: TabModel
@@ -71,6 +94,9 @@ private struct TabChip: View {
             .buttonStyle(.plain)
             .frame(width: 12)
             .help("Close Tab (⌘W)")
+            // The control is a filled circle: without this it is a button with
+            // no name at all.
+            .accessibilityLabel(TabAccessibility.closeLabel(title: tab.title))
 
             // §9.3: a detached tab's title is struck through — the buffer is
             // intact, but nothing on disk is behind it any more.
@@ -95,6 +121,14 @@ private struct TabChip: View {
                 .opacity(isDropTarget ? 1 : 0)
         }
         .contentShape(.rect)
+        // `.contain` rather than `.combine`: the close button keeps its own
+        // element, and the chip becomes the selectable thing it looks like.
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(TabAccessibility.label(
+            title: tab.title, fileName: tab.fileName,
+            isDirty: tab.isDirty, isDetached: tab.isDetached))
+        .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { workspace.activeTabID = tab.id }
         .onHover { isHovering = $0 }
         .onDrag { NSItemProvider(object: tab.id.uuidString as NSString) }
         .onDrop(of: TabDrop.types, isTargeted: $isDropTarget) { providers in

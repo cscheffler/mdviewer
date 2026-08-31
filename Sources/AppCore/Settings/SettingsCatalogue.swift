@@ -225,7 +225,12 @@ public enum SettingsCatalogue {
         // so today this colour has no element to land on.
         .init("links.wiki", .links, "Wiki-link Colour", .colour(""), .variable("wiki-colour"),
               note: "Resolved wiki-links. Every link is unresolved until the vault index ships."),
-        .init("links.broken", .links, "Broken Wiki-link", .colour("#c2410c"),
+        // Automatic by default, like every other colour here: a frozen
+        // `#c2410c` was emitted on every load and out-specified base.css's
+        // fallback, which is where the appearance-aware pair now lives — it
+        // measured 3.22:1 on the dark canvas, the least legible thing on the
+        // page (§11).
+        .init("links.broken", .links, "Broken Wiki-link", .colour(""),
               .variable("wiki-broken-colour")),
     ]
 
@@ -327,23 +332,24 @@ public enum SettingsCatalogue {
         .init("editor.size", .editor, "Size", .number(13), .local, range: 9...28),
         .init("editor.lineHeight", .editor, "Line Height", .number(1.3), .local, range: 1...2.4),
         .init("editor.lineNumbers", .editor, "Line Numbers", .flag(false), .local,
-              unavailable: "Editor gutter ships with M9."),
+              unavailable: "Not implemented — §8.4 asks for it; the source pane draws no gutter."),
         .init("editor.softWrap", .editor, "Soft Wrap", .flag(true), .local),
         .init("editor.wrapGuide", .editor, "Wrap Guide Column", .number(0), .local, range: 0...200,
-              note: "0 hides it.", unavailable: "Editor gutter ships with M9."),
+              note: "0 hides it.",
+              unavailable: "Not implemented — §8.4 asks for it; the source pane draws no guide."),
         .init("editor.invisibles", .editor, "Show Invisibles", .flag(false), .local,
-              unavailable: "Editor chrome ships with M9."),
+              unavailable: "Not implemented — §8.4 asks for it; only a hard break is marked (§5.1)."),
         .init("editor.highlightLine", .editor, "Highlight Current Line", .flag(false), .local,
-              unavailable: "Editor chrome ships with M9."),
+              unavailable: "Not implemented — §8.4 asks for it; the caret line carries no band."),
         .init("editor.syntaxTheme", .editor, "Syntax Colour Theme", .choice("system"),
               .local, choices: ["system"],
-              note: "One appearance-aware palette today (§5.1).",
-              unavailable: "Alternative editor palettes ship with M9."),
+              unavailable: "Not implemented — §8.4 asks for it; §5.1's appearance-aware "
+                + "palette is the only one."),
         .init("editor.tabWidth", .editor, "Tab Width", .number(4), .local, range: 1...8),
         .init("editor.softTabs", .editor, "Insert Spaces", .flag(true), .local,
-              unavailable: "Editor chrome ships with M9."),
+              unavailable: "Not implemented — §8.4 asks for it; Tab inserts a tab character."),
         .init("editor.autoPair", .editor, "Auto-pair Brackets", .flag(false), .local,
-              unavailable: "Editor chrome ships with M9."),
+              unavailable: "Not implemented — §8.4 asks for it; nothing closes a bracket for you."),
         .init("editor.spellCheck", .editor, "Spell Check", .flag(false), .local),
         // §8.4: each substitution is individually toggleable, and each is off
         // because it damages syntax-bearing text with no model of markdown.
@@ -363,12 +369,12 @@ public enum SettingsCatalogue {
         .init("app.panes", .application, "Pane Arrangement", .choice("renderedLeft"), .local,
               choices: ["renderedLeft", "renderedRight"]),
         .init("app.splitRatio", .application, "Default Split", .number(0.5), .local, range: 0.2...0.8,
-              unavailable: "Per-document view state ships with M6."),
+              unavailable: "Not implemented — §8.5 asks for it; HSplitView keeps its own divider."),
         .init("app.viewMode", .application, "Default View", .choice("split"), .local,
               choices: ["split", "sourceOnly", "renderedOnly"]),
         .init("app.syncScroll", .application, "Synchronise Scrolling", .flag(true), .local),
         .init("app.syncCaret", .application, "Follow the Caret", .flag(false), .local,
-              unavailable: "Caret-driven sync ships with M9."),
+              unavailable: "Not implemented — §8.5 asks for it; §7 syncs the viewport only."),
         .init("app.debounce", .application, "Preview Debounce", .number(120), .local,
               range: 0...600, note: "Milliseconds (§4.2)."),
         .init("app.vaultRoot", .application, "Vault Root", .text(""), .local,

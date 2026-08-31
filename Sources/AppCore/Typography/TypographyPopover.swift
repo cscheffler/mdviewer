@@ -68,21 +68,54 @@ struct TypographyToolbarItem: View {
     @Environment(Workspace.self) private var workspace
     @Environment(SettingsStore.self) private var settings
 
+    /// What VoiceOver says (§11).
+    ///
+    /// The accessibility tree of the running app read `AXButton desc="10"` — a
+    /// number, for the one control §6.5 puts in the toolbar and the one that
+    /// rewrites every suggestion in the document. A toolbar item takes its
+    /// accessible name from the `Label`'s *title* and from nothing else:
+    /// `.accessibilityLabel` on the item, on the button and on the label were
+    /// each probed at count 10 and each left `AXDescription` at "10", and
+    /// `AXHelp` comes back nil, so `.help(…)` does not carry it either. The
+    /// title is therefore this sentence, and `CountOnly` below draws the
+    /// number in its place.
+    static func accessibilityName(count: Int) -> String {
+        count == 1 ? "1 typography suggestion" : "\(count) typography suggestions"
+    }
+
     var body: some View {
         let count = workspace.activeTab?.suggestions.count ?? 0
         Button {
             guard let tab = workspace.activeTab else { return }
             TypographyActions.fixTypography(tab, settings: settings, in: workspace)
         } label: {
-            // Title *and* icon: a toolbar shows the icon alone by default, and
-            // the count is the whole point of the control.
-            Label("\(count)", systemImage: "textformat.abc.dottedunderline")
-                .labelStyle(.titleAndIcon)
-                .monospacedDigit()
+            // The *title* is the sentence, and the style draws the number.
+            Label(Self.accessibilityName(count: count),
+                  systemImage: "textformat.abc.dottedunderline")
+                .labelStyle(CountOnly(count: count))
         }
         .help(count == 1
               ? "1 typography suggestion — fix it"
               : "\(count) typography suggestions — fix them all")
         .disabled(workspace.activeTab == nil || count == 0)
+    }
+}
+
+/// Icon plus the bare count, dropping the `Label`'s title from what is drawn.
+///
+/// The title still exists, which is the point: macOS takes a toolbar item's
+/// accessible name from it and ignores `.accessibilityLabel` on the item, on
+/// the button and on the label alike — probed in the running app at count 10,
+/// where `AXDescription` stayed "10" through all three. Rendering the title
+/// would put "10 typography suggestions" in the toolbar; rendering only the
+/// count keeps §6.5's control the width it was.
+private struct CountOnly: LabelStyle {
+    let count: Int
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon
+            Text("\(count)").monospacedDigit()
+        }
     }
 }

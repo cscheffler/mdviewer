@@ -254,6 +254,22 @@ final class SyncRecorder: NSObject, WKScriptMessageHandler {
 
     func clear() { reports = [] }
 
+    /// Waits for a report rather than sleeping a fixed time for one.
+    ///
+    /// A `scroll` event crosses the JS bridge and comes back on the main
+    /// queue; under `swift test`'s parallelism that took longer than the 300 ms
+    /// this used to sleep, and `endAlignment` failed on three full runs in
+    /// eight while passing eight times out of eight on its own. A poll makes
+    /// the wait as long as it has to be and no longer; the assertions that
+    /// follow are unchanged, and a report that never arrives still fails them.
+    @MainActor
+    func waitForReport(timeout: Duration = .seconds(3)) async {
+        let deadline = ContinuousClock.now + timeout
+        while reports.isEmpty, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     nonisolated func userContentController(
         _ controller: WKUserContentController, didReceive message: WKScriptMessage
     ) {
@@ -432,7 +448,11 @@ struct PreviewScrollSyncTests {
         let recorder = SyncRecorder()
         let webView = try await page(Self.document, recorder: recorder)
         _ = try await webView.evaluateJavaScript("window.mdv.scrollToEnd()")
-        try await Task.sleep(for: .milliseconds(120))
+        // Longer than the page's own 120 ms release: waiting exactly as long as
+        // the timer being waited *for* is a coin toss, and when it came up the
+        // wrong way `programmatic` was still 1 and every report below was
+        // swallowed.
+        try await Task.sleep(for: .milliseconds(300))
         let remaining = try await webView.evaluateJavaScript("""
         document.documentElement.scrollHeight - window.innerHeight - window.scrollY
         """) as? Double
@@ -440,14 +460,29 @@ struct PreviewScrollSyncTests {
 
         // And a reader scroll at the bottom reports `atEnd`, which is what the
         // other pane needs in order to go to *its* end.
+        //
+        // Away and back in two steps, with the page given a chance to deliver a
+        // scroll event between them. Done in one turn — `scrollTo(0, 0)`
+        // immediately followed by `scrollTo(0, end)` — the two can coalesce into
+        // a position that never changed, and then there is no scroll event to
+        // report at all: this test failed on two runs in six that way, and the
+        // failure looked like the report being wrong rather than absent.
         recorder.clear()
         _ = try await webView.evaluateJavaScript("""
         window.dispatchEvent(new WheelEvent('wheel'));
         window.scrollTo(0, 0);
+        0
+        """)
+        await recorder.waitForReport()
+        recorder.clear()
+        _ = try await webView.evaluateJavaScript("""
+        window.dispatchEvent(new WheelEvent('wheel'));
         window.scrollTo(0, document.documentElement.scrollHeight);
         0
         """)
-        try await Task.sleep(for: .milliseconds(300))
+        await recorder.waitForReport()
+        // The bottom can arrive as more than one event; let the last of them land.
+        try await Task.sleep(for: .milliseconds(120))
         #expect(recorder.reports.last?["atEnd"] as? Bool == true,
                 "reports: \(recorder.reports)")
         #expect(recorder.reports.last?["user"] as? Bool == true)

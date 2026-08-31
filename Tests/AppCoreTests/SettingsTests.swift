@@ -592,10 +592,24 @@ struct ResolvedSettingsTests {
         let settings = SettingsStore()
         settings.set("app.exportDirectory", .text("~/Documents/Exports"), scope: .global, for: nil)
         #expect(settings.string("app.exportDirectory") == "~/Documents/Exports")
-        // …and nothing marked unavailable claims a milestone that has shipped.
+    }
+
+    /// The generalisation of the row above, after the same defect turned up
+    /// eight more times at M9.
+    ///
+    /// The M7 version of this guard looped over the catalogue asking whether
+    /// the note contained the literal `"M7"`. It was inert for every one of the
+    /// nine rows that then shipped saying "…ships with M9." and "…ships with
+    /// M6." — a guard that goes green on the very end-state it exists to
+    /// prevent. §14 makes M9 the last milestone, so *no* milestone is still to
+    /// come and a note that defers to one is false whichever number it names.
+    @Test("No disabled setting defers to a milestone")
+    func nothingDefersToAMilestone() throws {
+        let milestone = try Regex("\\bM[0-9]+\\b")
         for definition in SettingsCatalogue.all {
-            #expect(definition.unavailable?.contains("M7") != true,
-                    "\(definition.key) still defers to a shipped milestone")
+            guard let unavailable = definition.unavailable else { continue }
+            #expect(unavailable.firstMatch(of: milestone) == nil,
+                    "\(definition.key) defers to a milestone — \"\(unavailable)\" — but §14 ends at M9")
         }
     }
 

@@ -467,6 +467,44 @@ struct SourceHighlighterTests {
         expectFullyAttributed(first.storage)
     }
 
+    /// §5.1, and the M9 review's critical finding: SwiftUI drops the source
+    /// pane whenever the view mode leaves Split, so `SourceEditor.makeNSView`
+    /// builds a *second* `Editor` over a document that is already highlighted.
+    /// `Editor.init` used to attach the document before setting `textView.font`
+    /// and `textView.textColor`, both of which are `NSText` whole-storage
+    /// setters — so two menu clicks (View ▸ Rendered Only, View ▸ Split) left
+    /// every glyph plain black regular monospace, with no route back short of
+    /// reopening the file. Measured before the fix: the heading's colour came
+    /// back as `System textColor` and its font as the regular face.
+    @Test("A second editor over the same document does not wipe its colouring")
+    func aSecondEditorKeepsTheColouring() {
+        let doc = document("# Title\n\nbody with `code` in it.\n")
+        let first = Editor(document: doc)
+        // A headless editor reports an empty viewport, so `bind` painted the
+        // first line and left the rest to the settle pass (§5.2). Paint the
+        // lot: a fully coloured buffer is the state a real pane is in when the
+        // reader leaves Split and comes back.
+        doc.highlighter.invalidate()
+        doc.highlighter.rebuild(doc.storage, visible: wide)
+        _ = first
+        #expect(colour(doc.storage, at: 2) == SourceTheme.heading)
+        let bold = doc.storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont
+
+        let second = Editor(document: doc)
+        _ = second
+
+        #expect(colour(doc.storage, at: 2) == SourceTheme.heading,
+                "the heading lost its colour when the pane was rebuilt")
+        #expect(doc.storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont == bold,
+                "the heading lost its bold face when the pane was rebuilt")
+        // The code span is the sharpest witness: its *background* survived the
+        // bug (a whole-storage `.foregroundColor` write leaves `.backgroundColor`
+        // alone), so only the foreground tells a repaired storage from a wiped one.
+        let span = (doc.storage.string as NSString).range(of: "code")
+        #expect(colour(doc.storage, at: span.location) == SourceTheme.code)
+        expectFullyAttributed(doc.storage)
+    }
+
     /// SPEC 12, at the size that hurts: the scan converges in a line or two,
     /// but it used to sit behind an O(n) prefix — `lineStarts` was rebuilt over
     /// the whole buffer on every keystroke, which measured 35 ms per keystroke

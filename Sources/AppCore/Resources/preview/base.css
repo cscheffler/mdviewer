@@ -13,6 +13,34 @@
   --measure: 42rem;
   --rule: color-mix(in srgb, currentColor 15%, transparent);
   --sunken: color-mix(in srgb, currentColor 6%, transparent);
+  /* The five callout accents and the error red are the only colours here that
+     cannot be derived from `currentColor` — they carry meaning, not emphasis —
+     so they are the only ones that need naming twice. `light-dark()` resolves
+     against the *used* `color-scheme` above, which is what `--theme` forces, so
+     a page pinned to light keeps the light value on a dark Mac; a
+     `prefers-color-scheme` block would read the system appearance instead and
+     get that backwards.
+
+     The values are `SourceTheme.accent(_:)`'s, kind for kind, so the two panes
+     cannot disagree about what "warning" looks like. Measured in a WKWebView
+     under `NSAppearance(named:)`, composited over each callout's own 7%-tinted
+     background, light/dark, before → after:
+       note      4.32 / 3.31  →  5.55 / 6.98
+       tip       3.26 / 4.36  →  4.89 / 8.28
+       important 4.60 / 3.11  →  6.49 / 6.84
+       warning   2.93 / 4.84  →  4.84 / 8.65
+       caution   4.79 / 3.00  →  5.98 / 6.63
+     The titles are 16px/600 — below WCAG's large-text threshold — so 4.5:1
+     applies, and eight of those ten cells failed it. */
+  --callout-note-default: light-dark(#215cc7, #80b5ff);
+  --callout-tip-default: light-dark(#0e7a4a, #66d99e);
+  --callout-important-default: light-dark(#7038b3, #c79eff);
+  --callout-warning-default: light-dark(#8f6300, #f2c24d);
+  --callout-caution-default: light-dark(#b51726, #ff8c8c);
+  /* §16's "in red with its source legible". #c2410c alone measured 3.22:1 on
+     the dark canvas — the least legible thing on the page, and the one thing a
+     reader has to read character by character to fix. 5.18 / 7.32 now. */
+  --error-colour: light-dark(#c2410c, #ff8c6b);
 }
 
 * { box-sizing: border-box; }
@@ -163,7 +191,10 @@ pre.line-numbers > code { flex: 1 1 auto; min-width: 0; overflow-x: auto; white-
   flex: 0 0 auto;
   text-align: right;
   white-space: pre;
-  opacity: 0.4;
+  /* 0.4 measured 2.80:1 in light — line numbers are text, so the floor is
+     WCAG's 4.5:1, not the 3:1 a decorative mark could take. 0.56 measures
+     4.77:1 in light and 5.50:1 in dark. */
+  opacity: 0.56;
   font-variant-numeric: tabular-nums;
   border-right: 1px solid var(--rule);
   padding-right: 0.7em;
@@ -271,11 +302,13 @@ img.unresolved {
    Masked today only because §3.4 hard-codes `resolved: false`, so every
    wiki-link matches the `.broken` rule below (M6 resolves them). */
 .wikilink { color: var(--wiki-colour, var(--link-colour, color-mix(in srgb, currentColor 35%, #3a6fd8))); }
-.wikilink.broken { color: var(--wiki-broken-colour, #c2410c); text-decoration: underline dotted; }
+.wikilink.broken { color: var(--wiki-broken-colour, var(--error-colour)); text-decoration: underline dotted; }
 .footnote-ref a { text-decoration: none; }
 .raw-html { display: contents; }
 
-#placeholder { opacity: 0.45; font-style: italic; }
+/* 0.45 measured 3.35:1 in light; 0.55 measures 4.76:1 there and 5.91:1 in
+   dark. The empty state is the first text a reader ever sees in the pane. */
+#placeholder { opacity: 0.55; font-style: italic; }
 
 /* ── Maths (§3.4) ─────────────────────────────────────────────────────────── */
 .math-display { margin: var(--math-space, 1.2em) 0; counter-increment: mathblock; position: relative; }
@@ -291,12 +324,12 @@ img.unresolved {
 }
 .katex-display { margin: 0; }
 /* A TeX failure shows in red with its source legible, never blank (§16). */
-.math-error { color: #c2410c; font-family: var(--mono-font); font-size: 0.9em; }
-.katex-error { color: #c2410c; }
+.math-error { color: var(--error-colour); font-family: var(--mono-font); font-size: 0.9em; }
+.katex-error { color: var(--error-colour); }
 
 /* ── Callouts (§3.3) ──────────────────────────────────────────────────────── */
 .callout {
-  --accent: var(--callout-note, #3a6fd8);
+  --accent: var(--callout-note, var(--callout-note-default));
   margin: 0 0 1.2em;
   border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   border-left: 3px solid var(--accent);
@@ -304,10 +337,10 @@ img.unresolved {
   background: color-mix(in srgb, var(--accent) 7%, transparent);
   padding: var(--callout-padding, 0.7em) calc(var(--callout-padding, 0.7em) * 1.36);
 }
-.callout-tip       { --accent: var(--callout-tip, #1a9c5b); }
-.callout-important { --accent: var(--callout-important, #8250df); }
-.callout-warning   { --accent: var(--callout-warning, #bf8700); }
-.callout-caution   { --accent: var(--callout-caution, #cf222e); }
+.callout-tip       { --accent: var(--callout-tip, var(--callout-tip-default)); }
+.callout-important { --accent: var(--callout-important, var(--callout-important-default)); }
+.callout-warning   { --accent: var(--callout-warning, var(--callout-warning-default)); }
+.callout-caution   { --accent: var(--callout-caution, var(--callout-caution-default)); }
 
 .callout summary {
   font-weight: var(--callout-title-weight, 600);
@@ -442,13 +475,26 @@ body[data-footnote-degraded="1"] #content::after {
 /* ── Increase Contrast (§11) ──────────────────────────────────────────────── */
 /* The palette is built from `color-mix` against `currentColor`, so raising
    contrast is a matter of mixing less of the background in rather than naming a
-   second set of colours. Only the muted values move; text is already at full
-   contrast. */
+   second set of colours. Only the muted *marks* move.
+
+   `--sunken` deliberately does not. It is a background — of `code`, `pre`,
+   `th`, `img.unresolved` and `#front-matter` — and `pre code.hljs { background:
+   none }` strips highlight.js's own panel, so every syntax token paints
+   straight onto it. Mixing more `currentColor` into it moves the surface
+   *toward* the text: measured at 6% → 14%, `.hljs-keyword` fell 5.58 → 4.27 and
+   `.hljs-title` 7.22 → 5.54 in dark, two of them crossing from passing AA to
+   failing, for a reader who turned the setting on to read code. So the surface
+   stays where it is and the block gets an edge instead, which is what macOS
+   itself does. */
 @media (prefers-contrast: more) {
   :root {
     --rule: color-mix(in srgb, currentColor 45%, transparent);
-    --sunken: color-mix(in srgb, currentColor 14%, transparent);
   }
+  code { border: 1px solid var(--rule); }
+  /* The `pre` already draws the boundary; a second one around the code inside
+     it would box every fenced block twice. */
+  pre code { border: none; }
+  pre { border-color: var(--code-block-border, var(--rule)); }
   blockquote { color: inherit; }
   aside.footnote, #footnotes:not(:empty) { color: inherit; }
   #placeholder { opacity: 0.8; }

@@ -1,5 +1,66 @@
 import SwiftUI
 
+/// Every chord the menu bar claims (§11), as values rather than as source text.
+///
+/// Not tidiness. `ShortcutTests` used to parse this file for
+/// `.keyboardShortcut(` and take the first quoted literal on the line — so
+/// `KeyEquivalent(Character("\(n)"))` inside `ForEach(1...9)` folded all nine
+/// tab chords into a single entry called `\(n)+command`, and ⌘1–⌘9, nine of the
+/// app's most-used chords, were invisible to the collision checker that exists
+/// to protect them. A collision is silent: AppKit gives the chord to one
+/// command and the other simply stops working.
+///
+/// The obvious alternative — walking `NSApp.mainMenu` after the scene is built
+/// — is not available to the test process: SwiftUI populates the main menu from
+/// the `App` lifecycle, which `swift test` never runs, so `mainMenu` is nil
+/// there. Declaring the chords once and using them at both ends is the nearest
+/// thing that is a real value on both sides.
+enum Shortcuts {
+    static let new = KeyboardShortcut("n", modifiers: .command)
+    static let open = KeyboardShortcut("o", modifiers: .command)
+    static let closeTab = KeyboardShortcut("w", modifiers: .command)
+    static let save = KeyboardShortcut("s", modifiers: .command)
+    static let saveAs = KeyboardShortcut("s", modifiers: [.command, .shift])
+    static let exportHTML = KeyboardShortcut("e", modifiers: [.command, .shift])
+    static let print = KeyboardShortcut("p", modifiers: .command)
+    static let window = KeyboardShortcut("0", modifiers: .command)
+    static let find = KeyboardShortcut("f", modifiers: .command)
+    static let findNext = KeyboardShortcut("g", modifiers: .command)
+    static let findPrevious = KeyboardShortcut("g", modifiers: [.command, .shift])
+    static let useSelectionForFind = KeyboardShortcut("e", modifiers: .command)
+    static let focusOtherPane = KeyboardShortcut("\\", modifiers: [.option, .command])
+    static let highlightTypography = KeyboardShortcut("h", modifiers: [.control, .command])
+    static let fixTypography = KeyboardShortcut("t", modifiers: [.control, .command])
+    static let fixAtCaret = KeyboardShortcut(.return, modifiers: [.control, .command])
+    static let nextSuggestion = KeyboardShortcut("]", modifiers: [.control, .command])
+    static let previousSuggestion = KeyboardShortcut("[", modifiers: [.control, .command])
+    static let nextTab = KeyboardShortcut("]", modifiers: [.command, .shift])
+    static let previousTab = KeyboardShortcut("[", modifiers: [.command, .shift])
+    static let moveTabLeft = KeyboardShortcut("[", modifiers: [.command, .control, .shift])
+    static let moveTabRight = KeyboardShortcut("]", modifiers: [.command, .control, .shift])
+
+    /// ⌘1–⌘9 select a tab. Generated, which is exactly why the old checker
+    /// could not see them.
+    static func tab(_ index: Int) -> KeyboardShortcut {
+        KeyboardShortcut(KeyEquivalent(Character("\(index)")), modifiers: .command)
+    }
+
+    /// Every chord above, with the command it belongs to. The generated ones
+    /// are expanded here, so a checker sees nine tab chords and not one.
+    static var all: [(command: String, chord: KeyboardShortcut)] {
+        [("New", new), ("Open…", open), ("Close Tab", closeTab), ("Save", save),
+         ("Save As…", saveAs), ("Export as HTML…", exportHTML), ("Print…", print),
+         ("MDViewer Window", window), ("Find…", find), ("Find Next", findNext),
+         ("Find Previous", findPrevious), ("Use Selection for Find", useSelectionForFind),
+         ("Focus Other Pane", focusOtherPane), ("Highlight Typography", highlightTypography),
+         ("Fix Typography…", fixTypography), ("Fix Suggestion at Caret", fixAtCaret),
+         ("Next Suggestion", nextSuggestion), ("Previous Suggestion", previousSuggestion),
+         ("Next Tab", nextTab), ("Previous Tab", previousTab),
+         ("Move Tab Left", moveTabLeft), ("Move Tab Right", moveTabRight)]
+            + (1...9).map { ("Tab \($0)", tab($0)) }
+    }
+}
+
 /// Menu bar (§9.3). Attach with `.commands { AppCommands(workspace:) }`.
 public struct AppCommands: Commands {
     private let workspace: Workspace
@@ -39,9 +100,9 @@ public struct AppCommands: Commands {
     public var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New") { DocumentActions.newDocument(in: workspace) }
-                .keyboardShortcut("n", modifiers: .command)
+                .keyboardShortcut(Shortcuts.new)
             Button("Open…") { DocumentActions.showOpenPanel(workspace) }
-                .keyboardShortcut("o", modifiers: .command)
+                .keyboardShortcut(Shortcuts.open)
             // Recents comes from NSDocumentController without adopting
             // NSDocument (§9.5); this is the menu route to it.
             Menu("Open Recent") {
@@ -60,7 +121,7 @@ public struct AppCommands: Commands {
             Button("Close Tab") {
                 if let tab = workspace.activeTab { DocumentActions.close(tab, in: workspace) }
             }
-            .keyboardShortcut("w", modifiers: .command)
+            .keyboardShortcut(Shortcuts.closeTab)
             .disabled(workspace.activeTab == nil)
 
             Divider()
@@ -68,13 +129,13 @@ public struct AppCommands: Commands {
             Button("Save") {
                 if let tab = workspace.activeTab { DocumentActions.save(tab, in: workspace) }
             }
-            .keyboardShortcut("s", modifiers: .command)
+            .keyboardShortcut(Shortcuts.save)
             .disabled(workspace.activeTab == nil)
 
             Button("Save As…") {
                 if let tab = workspace.activeTab { DocumentActions.saveAs(tab, in: workspace) }
             }
-            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .keyboardShortcut(Shortcuts.saveAs)
             .disabled(workspace.activeTab == nil)
 
             Divider()
@@ -86,7 +147,7 @@ public struct AppCommands: Commands {
                     ExportActions.exportHTML(tab, settings: settings, in: workspace)
                 }
             }
-            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .keyboardShortcut(Shortcuts.exportHTML)
             .disabled(workspace.activeTab == nil)
 
             Button("Copy as HTML") {
@@ -101,7 +162,7 @@ public struct AppCommands: Commands {
                     ExportActions.print(tab, settings: settings, in: workspace)
                 }
             }
-            .keyboardShortcut("p", modifiers: .command)
+            .keyboardShortcut(Shortcuts.print)
             .disabled(workspace.activeTab == nil)
         }
 
@@ -110,7 +171,7 @@ public struct AppCommands: Commands {
         // the Dock icon (§9.6).
         CommandGroup(after: .windowList) {
             Button("MDViewer Window") { MainWindow.present() }
-                .keyboardShortcut("0", modifiers: .command)
+                .keyboardShortcut(Shortcuts.window)
         }
 
         // §5's find bar has no other way to be opened: SwiftUI contributes no
@@ -118,13 +179,13 @@ public struct AppCommands: Commands {
         CommandGroup(after: .textEditing) {
             Menu("Find") {
                 Button("Find…") { FindCommands.perform(.showFindInterface) }
-                    .keyboardShortcut("f", modifiers: .command)
+                    .keyboardShortcut(Shortcuts.find)
                 Button("Find Next") { FindCommands.perform(.nextMatch) }
-                    .keyboardShortcut("g", modifiers: .command)
+                    .keyboardShortcut(Shortcuts.findNext)
                 Button("Find Previous") { FindCommands.perform(.previousMatch) }
-                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    .keyboardShortcut(Shortcuts.findPrevious)
                 Button("Use Selection for Find") { FindCommands.perform(.setSearchString) }
-                    .keyboardShortcut("e", modifiers: .command)
+                    .keyboardShortcut(Shortcuts.useSelectionForFind)
             }
         }
 
@@ -145,7 +206,7 @@ public struct AppCommands: Commands {
             .pickerStyle(.inline)
 
             Button("Focus Other Pane") { workspace.activeTab?.focusOtherPane?() }
-                .keyboardShortcut("\\", modifiers: [.option, .command])
+                .keyboardShortcut(Shortcuts.focusOtherPane)
                 .disabled(workspace.activeTab == nil)
 
             Divider()
@@ -154,7 +215,7 @@ public struct AppCommands: Commands {
                 get: { settings.flag("typography.highlight") },
                 set: { settings.set("typography.highlight", .flag($0), scope: .global, for: nil) }
             ))
-            .keyboardShortcut("h", modifiers: [.control, .command])
+            .keyboardShortcut(Shortcuts.highlightTypography)
 
             Picker("Footnotes", selection: footnoteBinding) {
                 ForEach(FootnotePlacement.allCases) { Text($0.label).tag($0) }
@@ -175,7 +236,7 @@ public struct AppCommands: Commands {
                 TypographyActions.fixTypography(tab, settings: settings,
                                                 in: workspace, scope: scope)
             }
-            .keyboardShortcut("t", modifiers: [.control, .command])
+            .keyboardShortcut(Shortcuts.fixTypography)
             .disabled(workspace.activeTab == nil)
 
             Divider()
@@ -185,7 +246,7 @@ public struct AppCommands: Commands {
                     _ = TypographyActions.fixAtCaret(tab, settings: settings)
                 }
             }
-            .keyboardShortcut(.return, modifiers: [.control, .command])
+            .keyboardShortcut(Shortcuts.fixAtCaret)
             .disabled(workspace.activeTab == nil)
 
             Button("Next Suggestion") {
@@ -193,7 +254,7 @@ public struct AppCommands: Commands {
                     _ = TypographyActions.moveToSuggestion(tab, settings: settings, forward: true)
                 }
             }
-            .keyboardShortcut("]", modifiers: [.control, .command])
+            .keyboardShortcut(Shortcuts.nextSuggestion)
             .disabled(workspace.activeTab == nil)
 
             Button("Previous Suggestion") {
@@ -201,27 +262,27 @@ public struct AppCommands: Commands {
                     _ = TypographyActions.moveToSuggestion(tab, settings: settings, forward: false)
                 }
             }
-            .keyboardShortcut("[", modifiers: [.control, .command])
+            .keyboardShortcut(Shortcuts.previousSuggestion)
             .disabled(workspace.activeTab == nil)
         }
 
         CommandMenu("Navigate") {
             Button("Next Tab") { workspace.cycleTab(by: 1) }
-                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .keyboardShortcut(Shortcuts.nextTab)
             Button("Previous Tab") { workspace.cycleTab(by: -1) }
-                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .keyboardShortcut(Shortcuts.previousTab)
             Divider()
             // Not ⌃⌘[ / ⌃⌘], which §6.5 spends on Previous/Next Suggestion.
             // Both pairs carried the same mask, and only one of them could
             // ever fire.
             Button("Move Tab Left") { workspace.moveActiveTab(by: -1) }
-                .keyboardShortcut("[", modifiers: [.command, .control, .shift])
+                .keyboardShortcut(Shortcuts.moveTabLeft)
             Button("Move Tab Right") { workspace.moveActiveTab(by: 1) }
-                .keyboardShortcut("]", modifiers: [.command, .control, .shift])
+                .keyboardShortcut(Shortcuts.moveTabRight)
             Divider()
             ForEach(1...9, id: \.self) { n in
                 Button("Tab \(n)") { workspace.selectTab(at: n - 1) }
-                    .keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command)
+                    .keyboardShortcut(Shortcuts.tab(n))
             }
         }
     }

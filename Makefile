@@ -17,7 +17,7 @@ export APP_NAME BUNDLE_ID VERSION BUILD_NUMBER CONFIG
 APP := build/$(APP_NAME).app
 
 .DEFAULT_GOAL := help
-.PHONY: help build bundle run test check icon clean release install dmg shot
+.PHONY: help build bundle run test check bench icon clean release install dmg shot
 
 help: ## Show this help
 	@grep -hE '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | sort | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-9s\033[0m %s\n", $$1, $$2}'
@@ -38,8 +38,13 @@ run: bundle ## Build, bundle, and launch the app
 shot: bundle ## Launch and screenshot the main window to build/screenshot.png
 	@Scripts/screenshot.sh
 
+# `set -o pipefail` because make takes the status of the *last* command in a
+# pipeline: without it the target reported success off `grep` while the output
+# it printed said a §12 budget had been blown. Verified by tightening the render
+# budget to 1 ms — the suite failed, the ✘ lines printed, and `make bench` still
+# exited 0.
 bench: ## Measure §12's performance targets (release build)
-	swift test -c release --filter PerformanceTests 2>&1 | grep -E '§12|Test run|✘'
+	set -o pipefail; swift test -c release --filter PerformanceTests 2>&1 | grep -E '§12|Test run|✘'
 
 icon: ## Regenerate App/AppIcon.icns
 	@mkdir -p build
