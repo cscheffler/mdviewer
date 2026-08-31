@@ -132,6 +132,24 @@ public struct AppCommands: Commands {
         // `CommandMenu("View")` is a *new* top-level menu, and the bar read
         // File, Edit, View, View, Navigate.
         CommandGroup(after: .toolbar) {
+            // §11's "full keyboard operation". ⌘1–9 already select tabs, so
+            // the view modes take the option row rather than colliding.
+            Picker("View Mode", selection: Binding(
+                get: { settings.string("app.viewMode") },
+                set: { settings.set("app.viewMode", .choice($0), scope: .global, for: nil) }
+            )) {
+                Text("Split").tag("split")
+                Text("Source Only").tag("sourceOnly")
+                Text("Rendered Only").tag("renderedOnly")
+            }
+            .pickerStyle(.inline)
+
+            Button("Focus Other Pane") { workspace.activeTab?.focusOtherPane?() }
+                .keyboardShortcut("\\", modifiers: [.option, .command])
+                .disabled(workspace.activeTab == nil)
+
+            Divider()
+
             Toggle("Highlight Typography", isOn: Binding(
                 get: { settings.flag("typography.highlight") },
                 set: { settings.set("typography.highlight", .flag($0), scope: .global, for: nil) }

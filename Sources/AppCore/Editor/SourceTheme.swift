@@ -9,10 +9,37 @@ import AppKit
 /// no redraw hook of ours in the path (§11).
 @MainActor
 enum SourceTheme {
+    /// §11: Increase Contrast is honoured here rather than by a second
+    /// palette. The setting is read *inside* the dynamic provider, so it
+    /// re-resolves when the reader changes it with no redraw hook of ours in
+    /// the path — the same property that already makes light and dark work.
     static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
         NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let base = isDark ? dark : light
+            guard NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast else { return base }
+            return heighten(base, onDark: isDark)
         }
+    }
+
+    /// Pushes a token colour away from the background it sits on. The hue is
+    /// left where it is: these hues carry meaning in §5.1, and rotating them
+    /// would make "heading blue" and "link blue" harder to tell apart, which is
+    /// the opposite of the point.
+    static func heighten(_ colour: NSColor, onDark: Bool) -> NSColor {
+        guard let srgb = colour.usingColorSpace(.sRGB) else { return colour }
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        srgb.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        // Saturation moves *with* brightness, not against it. Raising both on a
+        // dark background measurably lowered contrast — heading blue went from
+        // 8.62:1 to 7.76:1 — because a more saturated colour is a darker one,
+        // and the background it had to escape was already dark.
+        return NSColor(
+            hue: hue,
+            saturation: onDark ? saturation * 0.75 : min(1, saturation * 1.15),
+            brightness: onDark ? min(1, brightness + (1 - brightness) * 0.5)
+                               : max(0, brightness * 0.55),
+            alpha: alpha)
     }
 
     static let heading    = dynamic(light: #colorLiteral(red: 0.05, green: 0.28, blue: 0.63, alpha: 1), dark: #colorLiteral(red: 0.53, green: 0.75, blue: 1.00, alpha: 1))

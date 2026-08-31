@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 
 /// The source pane (§5). Plain text only, one monospace size, find bar on.
 struct SourceEditor: NSViewRepresentable {
@@ -29,9 +30,35 @@ struct SourceEditor: NSViewRepresentable {
         context.coordinator.workspace = workspace
         context.coordinator.show(tab)
         context.coordinator.editor?.apply(settings.editorSettings)
+        // §11: keyboard-only pane switching. Registered here rather than once,
+        // because one editor serves every tab and a switch rebinds it (§2.4).
+        tab.focusOtherPane = { [weak scrollView] in
+            guard let window = scrollView?.window, let editor = scrollView?.documentView
+            else { return }
+            let editorHasFocus = window.firstResponder === editor
+                || (window.firstResponder as? NSView)?.isDescendant(of: editor) == true
+            if editorHasFocus {
+                // The preview is a web view; asking it to take focus is enough
+                // for the keyboard to reach the page's own scrolling.
+                if let web = Self.preview(in: window) { window.makeFirstResponder(web) }
+            } else {
+                window.makeFirstResponder(editor)
+            }
+        }
         // §6.5's toggle. Pushed on every update because one highlighter serves
         // each document and the toggle is global.
         context.coordinator.refreshTypography()
+    }
+
+    /// The window's web view, wherever the split has put it.
+    @MainActor
+    static func preview(in window: NSWindow) -> WKWebView? {
+        func search(_ view: NSView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            for child in view.subviews { if let found = search(child) { return found } }
+            return nil
+        }
+        return window.contentView.flatMap(search)
     }
 
     @MainActor

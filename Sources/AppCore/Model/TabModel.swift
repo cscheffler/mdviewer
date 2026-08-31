@@ -81,6 +81,11 @@ public final class TabModel: Identifiable {
     /// Both are re-registered on every update, never once at creation: one
     /// editor and one web view serve every tab, so a switch rebinds them
     /// without either representable passing through `makeNSView` again (§2.4).
+    /// §11: moves first-responder status between the two panes. Registered by
+    /// the source pane, which is the only side that can ask AppKit to make
+    /// something else first responder.
+    @ObservationIgnored public var focusOtherPane: (() -> Void)?
+
     @ObservationIgnored public var movePreview: ((ScrollTarget) -> Void)?
     @ObservationIgnored public var moveEditor: ((ScrollTarget) -> Void)?
 

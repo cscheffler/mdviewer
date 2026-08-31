@@ -38,9 +38,12 @@ run: bundle ## Build, bundle, and launch the app
 shot: bundle ## Launch and screenshot the main window to build/screenshot.png
 	@Scripts/screenshot.sh
 
-icon: ## Regenerate App/AppIcon.icns from ICON_LETTER
+bench: ## Measure §12's performance targets (release build)
+	swift test -c release --filter PerformanceTests 2>&1 | grep -E '§12|Test run|✘'
+
+icon: ## Regenerate App/AppIcon.icns
 	@mkdir -p build
-	swift Scripts/make-icon.swift "$(ICON_LETTER)" build/AppIcon.iconset
+	swift Scripts/make-icon.swift build/AppIcon.iconset
 	iconutil -c icns build/AppIcon.iconset -o App/AppIcon.icns
 	@echo "Wrote App/AppIcon.icns"
 

@@ -439,6 +439,24 @@ body[data-footnote-degraded="1"] #content::after {
 #front-matter dt { font-weight: 600; opacity: 0.75; }
 #front-matter dd { margin: 0; }
 
+/* ── Increase Contrast (§11) ──────────────────────────────────────────────── */
+/* The palette is built from `color-mix` against `currentColor`, so raising
+   contrast is a matter of mixing less of the background in rather than naming a
+   second set of colours. Only the muted values move; text is already at full
+   contrast. */
+@media (prefers-contrast: more) {
+  :root {
+    --rule: color-mix(in srgb, currentColor 45%, transparent);
+    --sunken: color-mix(in srgb, currentColor 14%, transparent);
+  }
+  blockquote { color: inherit; }
+  aside.footnote, #footnotes:not(:empty) { color: inherit; }
+  #placeholder { opacity: 0.8; }
+  figcaption { opacity: 1; }
+  .mdv-gutter { opacity: 0.75; }
+  img.unresolved { color: inherit; border-style: solid; }
+}
+
 /* ── Print (§10) ──────────────────────────────────────────────────────────── */
 @media print {
   /* The screen palette is appearance-aware; paper is not. Forcing the light
