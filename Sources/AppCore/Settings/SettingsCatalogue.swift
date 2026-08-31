@@ -10,7 +10,7 @@ import Foundation
 public enum SettingsCatalogue {
     public static let all: [SettingDefinition] = page + body + headings + code
         + lists + tables + quotes + callouts + links + images + maths + footnotes
-        + rules + editor + application
+        + rules + typography + editor + application
 
     public static let byKey: [String: SettingDefinition] =
         Dictionary(uniqueKeysWithValues: all.map { ($0.key, $0) })
@@ -286,6 +286,37 @@ public enum SettingsCatalogue {
         .init("rules.spacing", .rules, "Spacing", .number(2),
               .variable("rule-spacing", unit: "em"), range: 0...6),
     ]
+
+    // MARK: - §6.2 Typography (global only)
+
+    /// One entry per §6.2 rule, defaulting to that table's action. Structural
+    /// dashes deliberately have no toggle: a `---` turned into an em dash
+    /// destroys a thematic break or a front-matter fence.
+    static let typography: [SettingDefinition] = TypographyRule.allCases.map { rule in
+        .init("typography.\(rule.rawValue)", .typography, rule.label,
+              .choice(TypographyRules.defaults[rule]?.rawValue ?? "off"), .local,
+              choices: RuleAction.allCases.map(\.rawValue),
+              note: note(for: rule))
+    } + [
+        .init("typography.confirmEach", .typography, "Fix Typography Mode",
+              .choice("automatic"), .local, choices: ["automatic", "confirm"],
+              note: "Automatic applies every high-confidence change at once (§6.4)."),
+        .init("typography.highlight", .typography, "Highlight Typography",
+              .flag(false), .local,
+              note: "Live marks are lexical only, and lower fidelity than the command (§6.5)."),
+    ]
+
+    static func note(for rule: TypographyRule) -> String? {
+        switch rule {
+        case .codeQuote, .codeDash:
+            "Confirm by default: a string literal may legitimately hold a typographic dash."
+        case .normaliseCurly:
+            "Off by default, so the tool never fights a deliberate choice."
+        case .frontMatterQuote:
+            "Confirm by default (§6.2)."
+        default: nil
+        }
+    }
 
     // MARK: - §8.4 Editor (global only)
 

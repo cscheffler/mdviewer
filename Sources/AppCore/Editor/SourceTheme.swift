@@ -30,6 +30,12 @@ enum SourceTheme {
     static let quote      = dynamic(light: #colorLiteral(red: 0.24, green: 0.44, blue: 0.30, alpha: 1), dark: #colorLiteral(red: 0.56, green: 0.81, blue: 0.63, alpha: 1))
     static let maths      = dynamic(light: #colorLiteral(red: 0.08, green: 0.45, blue: 0.47, alpha: 1), dark: #colorLiteral(red: 0.44, green: 0.85, blue: 0.86, alpha: 1))
     static let footnote   = dynamic(light: #colorLiteral(red: 0.51, green: 0.26, blue: 0.55, alpha: 1), dark: #colorLiteral(red: 0.85, green: 0.66, blue: 0.90, alpha: 1))
+    /// §6.5's live typography mark. Deliberately outside §5.1's palette: it
+    /// says "the tool would change this", not "this is a heading".
+    static let typographyMark = dynamic(
+        light: NSColor(srgbRed: 0.75, green: 0.35, blue: 0.05, alpha: 1),
+        dark: NSColor(srgbRed: 1.00, green: 0.70, blue: 0.35, alpha: 1))
+
     static let metadata   = NSColor.secondaryLabelColor
     /// A checked box reads as done rather than as one more list marker (§5.1).
     static let taskDone   = dynamic(light: #colorLiteral(red: 0.06, green: 0.44, blue: 0.27, alpha: 1), dark: #colorLiteral(red: 0.40, green: 0.85, blue: 0.62, alpha: 1))

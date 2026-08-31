@@ -25,6 +25,10 @@ struct SourceEditor: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.show(tab)
         context.coordinator.editor?.apply(settings.editorSettings)
+        // §6.5's toggle. Pushed on every update because one highlighter serves
+        // each document and the toggle is global.
+        context.coordinator.editor?.applyTypography(
+            settings.highlightsTypography ? settings.typographyRules : nil)
     }
 
     @MainActor
@@ -631,6 +635,16 @@ final class Editor: NSObject, @preconcurrency NSTextStorageDelegate {
         textView.isAutomaticSpellingCorrectionEnabled = settings.spellingCorrection
         textView.smartInsertDeleteEnabled = settings.smartInsertDelete
         textView.isAutomaticTextCompletionEnabled = settings.textCompletion
+    }
+
+    /// §6.5: turning the marks on or off repaints, because they are painted
+    /// by the same pass that paints everything else.
+    func applyTypography(_ rules: TypographyRules?) {
+        guard let document = boundDocument else { return }
+        guard document.highlighter.typographyRules != rules else { return }
+        document.highlighter.typographyRules = rules
+        document.highlighter.invalidate()
+        document.highlighter.rebuild(document.storage, visible: visibleCharacterRange)
     }
 
     func bind(to document: Document, selection: NSRange) {

@@ -8,6 +8,10 @@ import Observation
 /// of a dead-end OK.
 public enum WorkspaceAlert {
     case message(String)
+    /// An outcome worth stating that is not a failure — §6.4's summary is the
+    /// first. Reusing `.message` titled a successful run "Couldn't complete
+    /// that", which is exactly backwards.
+    case notice(title: String, detail: String)
     case pathAlreadyOpen(TabModel, URL)
     case encodingCannotRepresent(TabModel, URL?, String.Encoding)
 }
@@ -18,6 +22,8 @@ extension WorkspaceAlert {
         switch self {
         case .message:
             "Couldn’t complete that"
+        case .notice(let title, _):
+            title
         case .pathAlreadyOpen(_, let url):
             "“\(url.lastPathComponent)” is already open"
         case .encodingCannotRepresent(_, _, let encoding):
@@ -29,6 +35,8 @@ extension WorkspaceAlert {
         switch self {
         case .message(let text):
             text
+        case .notice(_, let detail):
+            detail
         case .pathAlreadyOpen(let clash, _):
             """
             It’s open in the tab “\(clash.title)”. Two tabs over one file would \
@@ -69,6 +77,9 @@ public final class Workspace {
     /// The standard Recents list, populated without adopting `NSDocument`
     /// (§9.5). Mirrored here so the menu and the empty state observe it.
     public private(set) var recentDocuments: [URL] = []
+
+    /// §6.4's confirm walk, while one is open.
+    public var typographySession: TypographySession?
 
     /// §9. Optional so a model-level test can run with no filesystem behind it.
     @ObservationIgnored public weak var persistence: Persistence?
@@ -287,6 +298,11 @@ public final class Workspace {
     /// writes a file, and a write that fails silently is a file they think
     /// they have.
     public func report(_ message: String) { alert = .message(message) }
+
+    /// An outcome, not a failure (§6.4's summary).
+    public func notify(_ title: String, _ detail: String) {
+        alert = .notice(title: title, detail: detail)
+    }
 
     public func clearAlert() { alert = nil }
 

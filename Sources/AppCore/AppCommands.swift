@@ -132,9 +132,59 @@ public struct AppCommands: Commands {
         // `CommandMenu("View")` is a *new* top-level menu, and the bar read
         // File, Edit, View, View, Navigate.
         CommandGroup(after: .toolbar) {
+            Toggle("Highlight Typography", isOn: Binding(
+                get: { settings.flag("typography.highlight") },
+                set: { settings.set("typography.highlight", .flag($0), scope: .global, for: nil) }
+            ))
+            .keyboardShortcut("h", modifiers: [.control, .command])
+
             Picker("Footnotes", selection: footnoteBinding) {
                 ForEach(FootnotePlacement.allCases) { Text($0.label).tag($0) }
             }
+        }
+
+        // §6.4 and §6.5. A menu of its own: SwiftUI contributes no Format
+        // menu, and these are document-wide text actions rather than editing
+        // commands, so they do not belong under Edit.
+        CommandMenu("Format") {
+            Button("Fix Typography…") {
+                guard let tab = workspace.activeTab else { return }
+                // §6.4: scope is the selection when there is one.
+                let selection = tab.selectedRange
+                let scope = selection.length > 0
+                    ? selection.location..<(selection.location + selection.length)
+                    : nil
+                TypographyActions.fixTypography(tab, settings: settings,
+                                                in: workspace, scope: scope)
+            }
+            .keyboardShortcut("t", modifiers: [.control, .command])
+            .disabled(workspace.activeTab == nil)
+
+            Divider()
+
+            Button("Fix Suggestion at Caret") {
+                if let tab = workspace.activeTab {
+                    _ = TypographyActions.fixAtCaret(tab, settings: settings)
+                }
+            }
+            .keyboardShortcut(.return, modifiers: [.control, .command])
+            .disabled(workspace.activeTab == nil)
+
+            Button("Next Suggestion") {
+                if let tab = workspace.activeTab {
+                    _ = TypographyActions.moveToSuggestion(tab, settings: settings, forward: true)
+                }
+            }
+            .keyboardShortcut("]", modifiers: [.control, .command])
+            .disabled(workspace.activeTab == nil)
+
+            Button("Previous Suggestion") {
+                if let tab = workspace.activeTab {
+                    _ = TypographyActions.moveToSuggestion(tab, settings: settings, forward: false)
+                }
+            }
+            .keyboardShortcut("[", modifiers: [.control, .command])
+            .disabled(workspace.activeTab == nil)
         }
 
         CommandMenu("Navigate") {

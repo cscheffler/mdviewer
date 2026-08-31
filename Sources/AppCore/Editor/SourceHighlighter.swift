@@ -15,6 +15,11 @@ final class SourceHighlighter {
     /// legitimately converged one — so the scan would stop at the first
     /// inserted line and leave the rest of the document stale.
     private var states: [LineScanner.ScanState?] = []
+
+    /// §6.5's live marks, or nil when the toggle is off. Held here because the
+    /// marks ride this pass — they need the same per-line entry state, without
+    /// which a mark inside a fence would be misclassified as prose.
+    var typographyRules: TypographyRules?
     private var lineStarts: [Int] = []
     private var frontMatterEnd: Int?
 
@@ -209,6 +214,11 @@ final class SourceHighlighter {
             let tokens = MarkdownTokenizer.tokens(for: body, state: entry,
                                                   paragraphOpen: paragraphOpen)
             apply(tokens, body: range, extent: lineExtent(line, in: text), in: storage)
+            if let typographyRules {
+                markTypography(body, entry: entry,
+                               inFrontMatter: frontMatterEnd.map { line < $0 } ?? false,
+                               rules: typographyRules, at: range, in: storage)
+            }
             // A setext underline turns the line above it into a heading, which
             // a line-local tokenizer cannot see when that line is scanned.
             if paragraphOpen, entry.isNone, line > 0, LineScanner.isSetextUnderline(body) {
@@ -318,6 +328,21 @@ final class SourceHighlighter {
         if NSMaxRange(extent) > tail {
             storage.setAttributes(Editor.baseAttributes,
                                   range: NSRange(location: tail, length: NSMaxRange(extent) - tail))
+        }
+    }
+
+    /// §6.5. Layered *over* §5.1's attributes rather than replacing them: the
+    /// reader still needs to see that a quote is inside a code span while being
+    /// told the tool would change it.
+    private func markTypography(
+        _ body: String, entry: BlockState, inFrontMatter: Bool,
+        rules: TypographyRules, at range: NSRange, in storage: NSTextStorage
+    ) {
+        for mark in LiveMarks.ranges(line: body, state: entry,
+                                     inFrontMatter: inFrontMatter, rules: rules) {
+            let absolute = NSRange(location: range.location + mark.location, length: mark.length)
+            guard NSMaxRange(absolute) <= storage.length else { continue }
+            storage.addAttributes(LiveMarks.attributes, range: absolute)
         }
     }
 

@@ -28,11 +28,17 @@ public enum SettingValue: Codable, Equatable, Sendable {
 public enum SettingGroup: String, CaseIterable, Sendable {
     case page, body, headings, code, lists, tables, quotes, callouts
     case links, images, maths, footnotes, rules
+    case typography
     case editor, application
 
     /// §8.1: rendering settings are per-document overridable; editor and
     /// application settings are global only.
-    public var isOverridable: Bool { self != .editor && self != .application }
+    public var isOverridable: Bool {
+        // §6.2's rules are a property of how the reader writes, not of
+        // one document, so typography joins editor and application as
+        // global-only.
+        self != .editor && self != .application && self != .typography
+    }
 
     public var label: String {
         switch self {
@@ -49,6 +55,7 @@ public enum SettingGroup: String, CaseIterable, Sendable {
         case .maths: "Maths"
         case .footnotes: "Footnotes"
         case .rules: "Rules"
+        case .typography: "Typography"
         case .editor: "Editor"
         case .application: "Application"
         }

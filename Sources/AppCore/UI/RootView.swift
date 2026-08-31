@@ -38,6 +38,14 @@ public struct RootView: View {
         .onChange(of: settings.string("app.vaultRoot")) { _, _ in
             workspace.persistence?.applyVaultRoot()
         }
+        // §6.4's confirm walk. A sheet rather than a window: it is a decision
+        // about the document in front of the reader.
+        .sheet(item: Binding(
+            get: { workspace.typographySession },
+            set: { workspace.typographySession = $0 }
+        )) { session in
+            TypographySheet(session: session)
+        }
         .onDrop(of: FileDrop.types, isTargeted: nil) { providers in
             FileDrop.accept(providers, in: workspace)
         }
@@ -50,7 +58,7 @@ public struct RootView: View {
             presenting: workspace.alert
         ) { alert in
             switch alert {
-            case .message:
+            case .message, .notice:
                 Button("OK") { workspace.clearAlert() }
             case .pathAlreadyOpen(let clash, _):
                 Button("Switch to Tab") {

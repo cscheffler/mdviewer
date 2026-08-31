@@ -113,6 +113,7 @@ public struct SettingsView: View {
         case .maths: "function"
         case .footnotes: "text.append"
         case .rules: "minus"
+        case .typography: "textformat.abc.dottedunderline"
         case .editor: "square.and.pencil"
         case .application: "gearshape"
         }

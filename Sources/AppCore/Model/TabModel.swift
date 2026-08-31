@@ -44,6 +44,11 @@ public final class TabModel: Identifiable {
     /// memory whatever it overrides (§9.6).
     public var recordID: UUID?
 
+    /// §6.5 ignores raised before this document has a §9.1 record — an
+    /// untitled document has none until first save (§9.6), and an ignore made
+    /// meanwhile must not be lost.
+    public var pendingIgnores: [IgnoredSubstitution] = []
+
     /// §9.3: the buffer is intact but has no backing file. The tab keeps its
     /// content and its dirty state; ⌘S opens Save As rather than silently
     /// recreating the file.
