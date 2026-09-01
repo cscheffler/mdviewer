@@ -108,15 +108,32 @@ public final class Document {
     /// shape. Re-reading a file that another editor rewrote as CRLF, or with a
     /// BOM added, must carry that forward — otherwise the next ⌘S silently
     /// rewrites every line of it (§3.1).
-    public func adopt(_ file: TextFile) {
+    ///
+    /// §2.4: "a reload costs one undo step rather than thousands". It used to
+    /// cost *zero* and leave poison behind — see `replaceText` — so the step is
+    /// registered here, restoring the whole previous buffer. That is also what
+    /// makes the banner's "Reload and Discard Mine" recoverable: it was the one
+    /// unconfirmed gesture in the app that destroyed unsaved text outright.
+    public func adopt(_ file: TextFile, undoActionName: String? = "Reload") {
+        let previous = snapshot()
         encoding = file.encoding
         lineEndings = file.lineEndings
         bom = file.bom
         replaceText(file.text)      // records the saved state, so this is clean
+        if let undoActionName { registerBufferUndo(previous, actionName: undoActionName) }
     }
 
     public var text: String { storage.string }
     public var isUntitled: Bool { url == nil }
+
+    /// Whether adopting this file would change anything at all — its text or
+    /// the shape §3.1 writes it back in. `adopt` is destructive by design
+    /// (§2.4: the buffer and the undo stack go together), so §9.3's reload
+    /// checks first.
+    public func matches(_ file: TextFile) -> Bool {
+        file.text == text && file.encoding == encoding
+            && file.lineEndings == lineEndings && file.bom == bom
+    }
 
     /// Tab title. Untitled documents are numbered by the workspace.
     public var displayName: String {
@@ -167,7 +184,29 @@ public final class Document {
     /// Wholesale buffer replacement — used by an external reload (§9.3).
     /// One `replaceCharacters` inside one undo group, so a reload costs a
     /// single undo step rather than thousands.
+    ///
+    /// **The undo stack goes with the buffer.** Every entry on it — `applyEdits`'
+    /// inverses below, and `NSTextView`'s own typing entries — carries absolute
+    /// `NSRange`s into the text being thrown away, and `perform` only rejects a
+    /// range past the *end* of the storage, so a stale offset inside the new
+    /// text mutates it silently instead of throwing. Verified on HEAD 2d34b11:
+    /// one typography fix, then §9.3's silent reload, then one ⌘Z turned
+    /// `BRAND NEW CONTENT FROM ANOTHER EDITOR` into
+    /// `BRAND NEW CONTENT F"OM ANOTHER EDITOR` — the inverse edit landing at its
+    /// old offset in text it had never touched — and left the tab dirty, so the
+    /// next ⌘S wrote that to disk. `adopt` re-registers the replacement itself
+    /// as one undoable step afterwards, which is what §2.4 asks for; clearing
+    /// first is what bounds the memory that step holds to one previous buffer.
     public func replaceText(_ new: String, markingDirty: Bool = false) {
+        replaceStorage(with: new)
+        isDirty = markingDirty
+        // A silent reload makes the buffer the file again; a dirty one leaves
+        // the file's own state unknown, so the old baseline is kept.
+        if !markingDirty { recordSavedState() }
+        undoManager.removeAllActions()
+    }
+
+    private func replaceStorage(with new: String) {
         // Before the edit, not after: the highlighter splices its line model
         // from the edits it is told about, and a wholesale replacement leaves
         // nothing of it to splice. Dropped first, the edit that follows is
@@ -180,10 +219,46 @@ public final class Document {
             with: new
         )
         storage.endEditing()
-        isDirty = markingDirty
-        // A silent reload makes the buffer the file again; a dirty one leaves
-        // the file's own state unknown, so the old baseline is kept.
-        if !markingDirty { recordSavedState() }
+    }
+
+    /// Everything a wholesale replacement overwrites — enough to put the
+    /// document back exactly as it was, including the shape §3.1 will write it
+    /// out in.
+    private struct BufferSnapshot {
+        let text: String
+        let encoding: String.Encoding
+        let lineEndings: LineEndings
+        let bom: ByteOrderMark
+    }
+
+    private func snapshot() -> BufferSnapshot {
+        BufferSnapshot(text: text, encoding: encoding, lineEndings: lineEndings, bom: bom)
+    }
+
+    /// Registers one undo step that puts the whole buffer back.
+    ///
+    /// The saved-state baseline is deliberately *not* restored with it: after
+    /// undoing a reload the buffer no longer matches the file, and §9.3's dot
+    /// means "differs from the file", so it has to light. `replaceStorage`
+    /// leaves that to `storageDidEdit`, which recomputes it against the
+    /// baseline the reload recorded.
+    private func registerBufferUndo(_ snapshot: BufferSnapshot, actionName: String) {
+        undoManager.registerUndo(withTarget: self) { document in
+            // UndoManager invokes on the thread that registered, which for this
+            // app is always the main actor.
+            MainActor.assumeIsolated {
+                let redo = document.snapshot()
+                document.encoding = snapshot.encoding
+                document.lineEndings = snapshot.lineEndings
+                document.bom = snapshot.bom
+                document.replaceStorage(with: snapshot.text)
+                // Registered while undoing, so this becomes the redo; it must
+                // not go through `replaceText`, which would clear the very
+                // stack this is being put on.
+                document.registerBufferUndo(redo, actionName: actionName)
+            }
+        }
+        undoManager.setActionName(actionName)
     }
 
     // MARK: - Ranged edits (§6.4)

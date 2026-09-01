@@ -13,6 +13,7 @@ public final class Persistence {
     public let vault = VaultIndex()
     let session: SessionStore
     let drafts: DraftJournal
+    let breadcrumb: RenderBreadcrumb
 
     private weak var workspace: Workspace?
     private weak var settings: SettingsStore?
@@ -32,6 +33,7 @@ public final class Persistence {
         self.records = DocumentRecords(store: store, probe: probe)
         self.session = SessionStore(store: store, delay: sessionDelay)
         self.drafts = DraftJournal(store: store, delay: draftDelay)
+        self.breadcrumb = RenderBreadcrumb(store: store)
         store.prepareDirectories()
     }
 
@@ -75,6 +77,12 @@ public final class Persistence {
     /// left ⌘N without a resolver, so a new note rendered every `[[link]]`
     /// broken for the whole session.
     public func didOpen(_ tab: TabModel) {
+        // §9.3's crash-safe restore, wired at the one funnel every tab passes
+        // through — the same reason the record and the watch are wired here.
+        let key = RenderBreadcrumb.key(for: tab)
+        tab.renderBreadcrumb = { [weak self] rendering in
+            if rendering { self?.breadcrumb.begin(key) } else { self?.breadcrumb.end(key) }
+        }
         attachRecord(to: tab)
         attachResolver(to: tab)
         rearmWatch(tab)
@@ -150,6 +158,7 @@ public final class Persistence {
     }
 
     public func didClose(_ tab: TabModel) {
+        breadcrumb.end(RenderBreadcrumb.key(for: tab))
         watchers.removeValue(forKey: tab.id)?.stop()
         drafts.discard(tabID: tab.id)
         scheduleSessionSave()
@@ -183,12 +192,27 @@ public final class Persistence {
         // defaults, and reverting the last override should not leave one behind.
         guard tab.recordID != nil || !tab.settingOverrides.isEmpty else { return }
         tab.recordID = records.claim(
-            url: url, text: tab.document.text,
+            url: url, text: Persistence.onDiskText(for: tab, at: url),
             overrides: tab.settingOverrides, preferring: tab.recordID,
             // The buffer may hold unsaved work; §9.2 refreshes a fingerprint on
             // open and on save, and this is neither.
             refreshingFingerprint: false
         ).id
+    }
+
+    /// §9.2 fingerprints what is on **disk**.
+    ///
+    /// `refreshingFingerprint: false` protects a record that already exists; a
+    /// record being *created* takes its fingerprint from whatever text it is
+    /// handed, and from here that is the live buffer. Tweaking the rendering
+    /// while drafting is exactly what per-document settings are for, so the
+    /// first override is often made over unsaved text — and a fingerprint of
+    /// text that was never on disk disarms the rename-survival §9.2 exists for:
+    /// discard the edits, rename the file, and the settings are gone.
+    /// `attachRecord` reads the file for precisely this reason.
+    static func onDiskText(for tab: TabModel, at url: URL) -> String {
+        guard tab.document.isDirty else { return tab.document.text }
+        return (try? TextFile.read(contentsOf: url))?.text ?? tab.document.text
     }
 
     // MARK: - §9.3 External changes
@@ -237,13 +261,36 @@ public final class Persistence {
     public func reload(_ tab: TabModel) {
         guard let url = tab.document.url else { return }
         guard let file = try? TextFile.read(contentsOf: url) else {
-            tab.isDetached = true
+            // A failed read is not a missing file. `chmod 000` produced the
+            // struck-through tab and "The file for this document is no longer
+            // there" for a file that was right where the reader left it — and
+            // an atomic write over a mode-000 file succeeds, so the Save As the
+            // banner steers them into was not even necessary. The other member
+            // of this bucket is an external write of undecodable bytes.
+            if FileManager.default.fileExists(atPath: url.path) {
+                tab.isUnreadable = true
+            } else {
+                tab.isDetached = true
+            }
+            return
+        }
+        tab.isUnreadable = false
+        // A watch event is not evidence that the file changed: `.attrib` fires
+        // for a `touch` or a `chmod`, and one `replaceItemAt` can deliver
+        // several events. Reloading anyway is not free now that the buffer and
+        // the undo stack travel together (§2.4) — the second reload of one
+        // external save registered its step against the text the first had
+        // already installed, so ⌘Z restored what was on screen and the reader's
+        // way back was gone. Measured as a flaky test before it was understood.
+        guard !tab.document.matches(file) else {
+            tab.externalChange = nil        // there is nothing to choose between
             return
         }
         let line = tab.syncLine
         tab.document.adopt(file)
         tab.externalChange = nil
         tab.syncLine = line
+        dismissTypographySession(for: tab)
         // §9.2 refreshes the fingerprint after an external reload too, so the
         // copy test's third case stays rare rather than becoming the norm for
         // every file edited elsewhere.
@@ -251,6 +298,26 @@ public final class Persistence {
             records.refresh(id, url: url, text: tab.document.text)
         }
         tab.scheduleRender(debounce: .zero)
+    }
+
+    /// §6.4's confirm walk holds absolute ranges into the buffer it was opened
+    /// against (`TypographySession.documentRevision`), and the sheet's own
+    /// before/after previews are read out of the live document — so once the
+    /// buffer has been replaced underneath it, everything the sheet is showing
+    /// is fiction. Taken down here rather than left to fail at Done, which is
+    /// several decisions later.
+    private func dismissTypographySession(for tab: TabModel) {
+        guard let workspace, let session = workspace.typographySession,
+              session.tab === tab, session.isStale
+        else { return }
+        workspace.typographySession = nil
+        workspace.notify(
+            "Review cancelled",
+            """
+            “\(tab.fileName)” changed on disk while you were reviewing it, so \
+            nothing was applied. Run Fix Typography again to review the \
+            document as it now stands.
+            """)
     }
 
     /// §9.3's "Keep mine": the buffer wins, and the banner goes away. The file
@@ -307,6 +374,10 @@ public final class Persistence {
     /// created**, so a draft and a session entry for one file never produce two
     /// tabs — which would each journal drafts and each write on ⌘S.
     public func restore(into workspace: Workspace) {
+        // Read before a single tab exists, and cleared straight away: a second
+        // crash must be judged on its own renders, not on the last run's.
+        let suspects = breadcrumb.suspects()
+        breadcrumb.forget()
         let state = session.load()
         var pending = drafts.all()
         var restoredAny = false
@@ -327,6 +398,7 @@ public final class Persistence {
             }
             guard let tab = workspace.restoreTab(entry: entry, draft: index.map { pending[$0] })
             else { continue }
+            suspend(tab, if: suspects)
             // Consumed only now: a draft dropped from `pending` before a tab
             // exists for it is a draft nothing will ever offer again.
             if let index { rekey(pending.remove(at: index), to: tab) }
@@ -338,6 +410,7 @@ public final class Persistence {
         // have come before the session was written.
         for draft in pending {
             guard let tab = workspace.restoreTab(entry: nil, draft: draft) else { continue }
+            suspend(tab, if: suspects)
             rekey(draft, to: tab)
             restoredAny = true
         }
@@ -350,6 +423,14 @@ public final class Persistence {
         // every insert above scheduled one — the last of them before the active
         // tab was chosen. Re-schedule now that the workspace is whole.
         scheduleSessionSave()
+    }
+
+    /// §9.3: this document was being rendered when the app last died. It comes
+    /// back with its text — which is what the reader came for, and what the
+    /// crash loop was keeping from them — and without the render that killed it.
+    private func suspend(_ tab: TabModel, if suspects: Set<String>) {
+        guard suspects.contains(RenderBreadcrumb.key(for: tab)) else { return }
+        tab.renderSuspended = true
     }
 
     /// `drafts/` is named by tab id, and restore does not always hand a tab the

@@ -43,6 +43,49 @@ struct WorkspaceTests {
         #expect(workspace.tabs.count == 1)
     }
 
+    /// One alert slot, assigned inside the loop, meant the reader heard about
+    /// the *last* failure only. Verified with three files, two of them
+    /// unreadable: one alert, naming the second, and the first file's absence
+    /// from the tab strip was the only sign it had not opened. A mixed Finder
+    /// drag reaches this path with no type filtering at all.
+    @Test("Several files that fail to open are reported together")
+    func everyFailureIsReported() throws {
+        let workspace = Workspace()
+        let good = try writeTemp(name: "good.md")
+        let bad1 = try writeTemp(name: "bad1.md")
+        let bad2 = try writeTemp(name: "bad2.md")
+        for bad in [bad1, bad2] {
+            try Data([0x00, 0xFF, 0xFE, 0x00, 0x01]).write(to: bad)
+        }
+
+        workspace.open([bad1, good, bad2])
+
+        #expect(workspace.tabs.map(\.title) == ["good.md"])
+        guard case .notice(let title, let detail)? = workspace.alert else {
+            Issue.record("one alert for two failures: \(String(describing: workspace.alert))")
+            return
+        }
+        #expect(title.contains("2 files"))
+        #expect(detail.contains("bad1.md"), "the first failure was swallowed")
+        #expect(detail.contains("bad2.md"))
+    }
+
+    /// A single failure still reads as one plain message, not as a list of one.
+    @Test("One file that fails to open is reported on its own terms")
+    func oneFailureIsAMessage() throws {
+        let workspace = Workspace()
+        let bad = try writeTemp(name: "bad.md")
+        try Data([0x00, 0xFF, 0xFE, 0x00, 0x01]).write(to: bad)
+
+        workspace.open([bad])
+
+        guard case .message? = workspace.alert else {
+            Issue.record("expected a plain message, got \(String(describing: workspace.alert))")
+            return
+        }
+        #expect(workspace.tabs.isEmpty)
+    }
+
     /// SPEC 9.5: several files open in the order Finder supplies them, with
     /// the first active.
     @Test("Opening several files keeps their order and activates the first")

@@ -92,6 +92,12 @@ public struct AppCommands: Commands {
         )
     }
 
+    /// Whether anything in the window can answer `performTextFinderAction:`.
+    /// Only `NSTextView` does, and Rendered Only has none on screen.
+    private var canFind: Bool {
+        workspace.activeTab != nil && settings.string("app.viewMode") != "renderedOnly"
+    }
+
     public init(workspace: Workspace, settings: SettingsStore) {
         self.workspace = workspace
         self.settings = settings
@@ -176,6 +182,17 @@ public struct AppCommands: Commands {
 
         // §5's find bar has no other way to be opened: SwiftUI contributes no
         // Find menu, so ⌘F reached nothing at all.
+        //
+        // Disabled where nothing can service it. `FindCommands.perform` sends
+        // `performTextFinderAction:` down the responder chain, and only
+        // `NSTextView` answers — so in Rendered Only, where no text view
+        // exists, ⌘F was an enabled menu item that did nothing at all, in the
+        // mode a viewer-first app is most likely to be read in. **SPEC.md:726
+        // states as fact that "⌘F in the preview routes to
+        // `WKWebView.find(_:configuration:)`"; it does not, and no
+        // `WKFindConfiguration` exists anywhere in the package.** Searching
+        // rendered text is a real gap; a control that claims to be available
+        // and is not is a worse one.
         CommandGroup(after: .textEditing) {
             Menu("Find") {
                 Button("Find…") { FindCommands.perform(.showFindInterface) }
@@ -187,6 +204,7 @@ public struct AppCommands: Commands {
                 Button("Use Selection for Find") { FindCommands.perform(.setSearchString) }
                     .keyboardShortcut(Shortcuts.useSelectionForFind)
             }
+            .disabled(!canFind)
         }
 
         // Into SwiftUI's own View menu, not a second one beside it:

@@ -259,6 +259,50 @@ struct TypographySessionTests {
                 "the ignore stopped matching once the document was edited")
     }
 
+    /// The confirm walk holds absolute UTF-16 ranges for its whole life, and
+    /// §9.3's watcher goes on firing while the sheet is up. Reproduced in the
+    /// running app on HEAD 2d34b11: both panes reloaded to unrelated prose with
+    /// the sheet still showing `Before: He said "hello" -- and left.`, and Done
+    /// produced `Some ent"rely "n–lated prose…` reported as "3 changes".
+    @Test("A walk whose document changed underneath it commits nothing")
+    func staleWalkCommitsNothing() {
+        let walk = session("He said \"hello\" -- and then left.\n")
+        while !walk.isFinished { walk.apply() }
+        #expect(walk.applied.count == 3, "the fixture stopped covering both rules")
+        #expect(!walk.isStale)
+
+        let replacement = "Some entirely unrelated prose with no punctuation issues here.\n"
+        walk.tab.document.replaceText(replacement)
+        #expect(walk.isStale, "the walk did not notice the buffer moving under it")
+
+        let summary = walk.commit()
+        #expect(walk.tab.document.text == replacement,
+                "the walk wrote into text the reader never reviewed: \(walk.tab.document.text.debugDescription)")
+        #expect(summary.contains("changed while the review was open"),
+                "the summary claimed \(summary)")
+    }
+
+    /// Belt and braces under the staleness check above: nothing may be applied
+    /// at a range that no longer holds the character it was computed from, by
+    /// whichever route it arrives. `Document.perform` cannot make this check —
+    /// a `TextEdit` carries no record of what it expected to replace.
+    @Test("A substitution whose text has moved is not applied")
+    func movedSubstitutionIsDropped() {
+        let model = tab("He said \"hello\" and then left.\n")
+        let stale = TypographyEngine.substitutions(in: model.document.text)
+        #expect(stale.count == 2)
+
+        // The same length, so every range is still in bounds — this is exactly
+        // the case that corrupts rather than throws.
+        let replacement = "Xx xxxx xxxxxxx xxx xxxx xxxxx\n"
+        #expect(replacement.utf16.count == model.document.text.utf16.count)
+        model.document.replaceText(replacement)
+
+        #expect(TypographyActions.apply(stale, to: model, actionName: "Fix Typography") == false)
+        #expect(model.document.text == replacement,
+                "a stale range was applied: \(model.document.text.debugDescription)")
+    }
+
     /// §6.5's popover shows the same before/after the walk does.
     @Test("A preview shows the occurrence in context")
     func preview() {

@@ -13,6 +13,26 @@ private func type(_ text: String, into textView: NSTextView) {
     }
 }
 
+/// An editor inside a real window, which is the only place first-responder
+/// status means anything.
+@MainActor
+private final class FocusHarness {
+    let tab = TabModel(document: Document(file: TextFile(text: "# hello\n")))
+    let editor: Editor
+    let coordinator: SourceEditor.Coordinator
+    let window: NSWindow
+
+    init() {
+        editor = Editor(document: tab.document)
+        coordinator = SourceEditor.Coordinator(tab: tab)
+        coordinator.connectSync(editor)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                          styleMask: [.titled], backing: .buffered, defer: true)
+        window.contentView?.addSubview(editor.scrollView)
+        editor.scrollView.frame = window.contentView?.bounds ?? .zero
+    }
+}
+
 @MainActor
 @Suite("Document editing and the editor binding")
 struct EditorTests {
@@ -121,6 +141,91 @@ struct EditorTests {
 
         #expect(handled, "nothing in the responder chain answered ⌘F")
         #expect(editor.scrollView.isFindBarVisible)
+    }
+
+    /// SPEC 7.2: a view-mode switch changes the `_ConditionalContent` branch in
+    /// `DocumentPane`, so SwiftUI tears the text view down and builds another —
+    /// and the new one starts at the top. Verified in the running app, in both
+    /// directions: the source pane snapped to the `---` of the front matter
+    /// while the preview held Section 4, and the two stayed disagreeing until
+    /// one of them was scrolled. Synchronised scrolling is the brief's headline
+    /// promise, and View ▸ Rendered Only is a one-keystroke control.
+    @Test("A source pane built fresh comes back to the line it was left on")
+    func aRebuiltEditorRestoresItsLine() {
+        let text = (1...400).map { "Line \($0) of the document." }.joined(separator: "\n") + "\n"
+        let tab = TabModel(document: Document(file: TextFile(text: text)))
+        tab.syncLine = 120
+
+        // What `makeNSView` does, in a window so the layout is real.
+        let editor = Editor(document: tab.document)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.contentView?.addSubview(editor.scrollView)
+        editor.scrollView.frame = window.contentView?.bounds ?? .zero
+        editor.textView.layoutSubtreeIfNeeded()
+
+        let coordinator = SourceEditor.Coordinator(tab: tab)
+        coordinator.connectSync(editor)
+        coordinator.show(tab)                       // what `updateNSView` does
+
+        let landed = editor.sourceLineAtTop ?? 1
+        #expect(abs(landed - 120) < 3, "the rebuilt pane came back on line \(landed)")
+    }
+
+    /// SPEC 11, and SPEC 1's definition of done: "⌘N, type, ⌘S". That sequence
+    /// produced nothing. The only `makeFirstResponder` in the app was inside
+    /// `focusOtherPane` (⌥⌘\), so at launch the window itself held focus,
+    /// every keystroke went nowhere, and there was no caret to say why.
+    @Test("The editor takes the keyboard when nothing in the window holds it")
+    func editorTakesFocusWhenIdle() {
+        let harness = FocusHarness()
+        #expect(harness.window.firstResponder === harness.window, "the launch state")
+
+        harness.coordinator.takeFocusIfIdle(harness.editor.scrollView, tab: harness.tab)
+
+        #expect(harness.window.firstResponder === harness.editor.textView,
+                "typing would go nowhere")
+    }
+
+    /// The other half of the rule: the reader's choice of pane is theirs.
+    /// ⌥⌘\ puts focus in the preview, and the next SwiftUI update must not
+    /// take it straight back.
+    @Test("Focus already given to something else is left alone")
+    func focusIsNotStolen() {
+        let harness = FocusHarness()
+        let elsewhere = NSTextField(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        harness.window.contentView?.addSubview(elsewhere)
+        harness.window.makeFirstResponder(elsewhere)
+
+        harness.coordinator.takeFocusIfIdle(harness.editor.scrollView, tab: harness.tab)
+
+        #expect(harness.window.firstResponder !== harness.editor.textView,
+                "the pane the reader chose lost the keyboard")
+    }
+
+    /// ⌘N is the case the window-state rule cannot cover: pressed with the
+    /// preview in front, something *does* hold focus — the web view — and the
+    /// new document still has to be the thing you can type into.
+    @Test("A document made by ⌘N takes the keyboard from whatever had it")
+    func newDocumentClaimsFocus() {
+        let harness = FocusHarness()
+        let elsewhere = NSTextField(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        harness.window.contentView?.addSubview(elsewhere)
+        harness.window.makeFirstResponder(elsewhere)
+        // What `Workspace.newDocument` marks the tab with.
+        harness.tab.wantsEditorFocus = true
+
+        harness.coordinator.takeFocusIfIdle(harness.editor.scrollView, tab: harness.tab)
+
+        #expect(harness.window.firstResponder === harness.editor.textView)
+        #expect(harness.tab.wantsEditorFocus == false, "the request must be consumed once")
+    }
+
+    @Test("⌘N marks the new document as wanting the keyboard")
+    func newDocumentAsksForFocus() {
+        let workspace = Workspace()
+        #expect(workspace.newDocument().wantsEditorFocus,
+                "nothing tells the editor this document was made to be typed into")
     }
 
     /// SPEC 2.4: undo belongs to the document. Shared with the window, ⌘Z in

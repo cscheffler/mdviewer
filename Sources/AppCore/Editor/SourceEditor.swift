@@ -48,6 +48,7 @@ struct SourceEditor: NSViewRepresentable {
         // §6.5's toggle. Pushed on every update because one highlighter serves
         // each document and the toggle is global.
         context.coordinator.refreshTypography()
+        context.coordinator.takeFocusIfIdle(scrollView, tab: tab)
     }
 
     /// The window's web view, wherever the split has put it.
@@ -96,7 +97,26 @@ struct SourceEditor: NSViewRepresentable {
                 }
             }
             registerMover(for: tab, editor: editor)
+            // §7.2, on the path that had none. A view-mode switch changes the
+            // `_ConditionalContent` branch in `DocumentPane`, so SwiftUI tears
+            // this text view down and builds another — and the new one starts
+            // at the top. The preview survives the same rebuild because its
+            // coordinator begins with `tab == nil` and therefore runs `adopt`
+            // → `pendingRestoreLine`; this one is built with the tab already
+            // set, so `show(_:)` early-returns and `restoreScroll` was never
+            // reached. Verified in the running app, in both directions: the
+            // source snapped to `---` at the front matter while the preview
+            // held Section 3, and they stayed disagreeing until one was
+            // scrolled.
+            //
+            // Read here, not at restore time: the fresh view reports its own
+            // position as the layout settles, and `stashViewState` would have
+            // written line 1 over the line being restored to.
+            pendingRestoreLine = tab.syncLine
         }
+
+        /// Where this pane must land when it is *built*, as opposed to rebound.
+        private var pendingRestoreLine: Double?
 
         /// The whole of `updateNSView`'s work, on the coordinator rather than
         /// the representable, so §13 can drive a tab switch without a SwiftUI
@@ -108,6 +128,12 @@ struct SourceEditor: NSViewRepresentable {
             // mover there left preview→editor sync dead in every tab after it:
             // the preview scrolled two screens and the source pane never moved.
             registerMover(for: tab, editor: editor)
+            if let line = pendingRestoreLine, self.tab === tab {
+                pendingRestoreLine = nil
+                // Held rather than fired once: the view has just been built and
+                // TextKit 2's height estimates are still settling (§7.1).
+                editor.scroll(to: .line(line))
+            }
             guard self.tab !== tab else { return }
             stashViewState(from: editor)
             self.tab = tab
@@ -200,6 +226,45 @@ struct SourceEditor: NSViewRepresentable {
             refreshTypography()
             recount()
         }
+
+        /// Puts the keyboard in the source pane when nothing else has it.
+        ///
+        /// The only `makeFirstResponder` in the app was inside `focusOtherPane`
+        /// (⌥⌘\), so nothing ever assigned focus at launch or on ⌘N: verified
+        /// with the app frontmost and the AX value read back after every
+        /// keystroke, the buffer was byte-identical afterwards, and there was
+        /// no caret to say why. §1's definition of done is "⌘N, type, ⌘S".
+        ///
+        /// Two triggers, and no others. `wantsEditorFocus` is ⌘N asking
+        /// explicitly. Otherwise the window's first responder must be the
+        /// *window itself* — what AppKit leaves when nothing inside it has been
+        /// focused, which is exactly the launch state. Once anything holds
+        /// focus, including the preview after ⌥⌘\ or the find bar, this does
+        /// nothing: the reader's choice of pane is theirs, not ours.
+        func takeFocusIfIdle(_ scrollView: NSScrollView, tab: TabModel) {
+            guard let editor = scrollView.documentView else { return }
+            guard let window = scrollView.window else {
+                // The first update runs before the view is in a window, which
+                // is the launch case — the one that matters most. Retried once
+                // per update rather than looped, so a pane that never gets a
+                // window costs one dispatch.
+                guard !awaitingWindow else { return }
+                awaitingWindow = true
+                DispatchQueue.main.async { [weak self, weak scrollView] in
+                    guard let self else { return }
+                    self.awaitingWindow = false
+                    guard let scrollView, scrollView.window != nil else { return }
+                    self.takeFocusIfIdle(scrollView, tab: tab)
+                }
+                return
+            }
+            let asked = tab.wantsEditorFocus
+            tab.wantsEditorFocus = false
+            guard asked || window.firstResponder === window else { return }
+            window.makeFirstResponder(editor)
+        }
+
+        private var awaitingWindow = false
 
         /// §6.5's toolbar count, recomputed off-main behind a debounce.
         func recount() {

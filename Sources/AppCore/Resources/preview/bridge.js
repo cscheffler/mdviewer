@@ -776,6 +776,15 @@
       const root = document.documentElement;
       const seen = new Set();
       let changed = false;
+      // §7: where the reader is, *before* the properties move every block.
+      // Base size is the single likeliest live settings edit, and it changes
+      // the height of everything while the page keeps its pixel scrollTop:
+      // measured, 16 → 24 px moved the preview three sections away from the
+      // source, and 24 → 15 px moved it seven — 28% of the document. The
+      // `ResizeObserver` below invalidates the anchor map but re-asserts
+      // nothing, because `heldLine` is null outside the 2 s window `apply()`
+      // opens. So the line is captured here and held after.
+      const held = lineAtOffset(window.scrollY, knotList());
       for (const name in vars) {
         seen.add(name);
         if (root.style.getPropertyValue(name) !== vars[name]) {
@@ -796,6 +805,15 @@
       // move, so a restyle has to re-place them. Every other mode is laid out
       // by CSS alone and needs nothing here.
       if (changed && requestedMode === "margin") typeset(placeFootnotes(requestedMode));
+      if (changed && held !== null) {
+        // The map describes the old heights; measuring after the properties
+        // are set is what makes the new offset for the same line.
+        knotCache = knots(anchors());
+        // `holdLine` rather than a single scroll: fonts and the observer's own
+        // re-placement land over the next few frames, and each one moves what
+        // was just measured (§7.1).
+        withoutReporting(() => holdLine(held));
+      }
       return changed;
     },
 
@@ -945,7 +963,15 @@
       const html = payload.html || {};
       documentSaved = payload.documentSaved !== false;
       requestedMode = payload.footnoteMode || "endOfDocument";
-      const anchor = topAnchor();
+      // Re-anchoring is right for an edit below the fold and wrong for a block
+      // prepended *above* a reader who is at the top: §8.3's Front Matter ▸
+      // Show as Metadata inserts at index 0, and the restore then scrolled the
+      // page down by exactly the new block's height to keep the old first block
+      // still — so the setting looked completely inert. Verified in a real web
+      // view with the app's own shell: scrollY went 0 → 89 and every metadata
+      // row landed above the viewport. At the top there is nothing to preserve;
+      // the top is the position.
+      const anchor = window.scrollY <= 1 ? null : topAnchor();
       const result = withoutReporting(() => {
         const morphed = morph(keys, lines, html);
         invalidateAnchors();

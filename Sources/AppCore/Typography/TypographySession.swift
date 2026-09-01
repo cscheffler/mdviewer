@@ -17,9 +17,25 @@ public final class TypographySession: Identifiable {
     /// New ignores raised during this walk, to be written to the §9.1 record.
     public private(set) var newIgnores: [IgnoredSubstitution] = []
 
+    /// What the buffer was when these substitutions were computed.
+    ///
+    /// Every `Substitution` carries an absolute UTF-16 range, held for the whole
+    /// walk, and §9.3's watcher goes on firing while the sheet is up: verified
+    /// on HEAD 2d34b11, both panes reloaded to unrelated prose with the sheet
+    /// still standing on `Before: He said "hello" -- and left.`, and Done then
+    /// wrote `Some ent"rely "n–lated prose…` into a document that had never
+    /// contained any of it. The reader agreed to changes in a text they were
+    /// shown; if that text is gone, so is their agreement.
+    public let documentRevision: Int
+
+    /// True once the buffer has moved under the walk (§2.4's revision is the
+    /// edit signal).
+    public var isStale: Bool { tab.document.revision != documentRevision }
+
     public init(tab: TabModel, substitutions: [Substitution]) {
         self.tab = tab
         self.pending = substitutions
+        self.documentRevision = tab.document.revision
     }
 
     public var current: Substitution? {
@@ -108,6 +124,13 @@ public final class TypographySession: Identifiable {
     /// behind it.
     @discardableResult
     public func commit() -> String {
+        // The ranges were computed against a buffer that no longer exists.
+        // `TypographyActions.apply` would drop them one by one on the content
+        // check below it; saying so once is more use than a summary reporting
+        // "0 changes" for a walk the reader spent time on.
+        guard !isStale else {
+            return "This document changed while the review was open, so nothing was applied. Run Fix Typography again to review it as it now stands."
+        }
         // The reader chose each of these, so nothing here is "ambiguous".
         guard !applied.isEmpty else {
             return TypographyEngine.summary([], skipped: skipped, skip: .chosen)

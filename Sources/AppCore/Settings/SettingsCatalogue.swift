@@ -49,6 +49,17 @@ public enum SettingsCatalogue {
         fontStacks[choice] ?? choice
     }
 
+    // Every `note:` and `unavailable:` below is rendered **verbatim** in the
+    // Settings window, as the row's subtitle, and read aloud by VoiceOver. They
+    // are the only explanatory text in that window, and they were written for
+    // the spec's author: Settings opened on Page, whose first row read "Front
+    // Matter — Changes the DOM (§4.3)", and the control BRIEF.md names most
+    // explicitly was subtitled "Moves elements between parents (§3.5)". Eight
+    // of sixteen panes carried something like it.
+    //
+    // So: a sentence for the person using the app, naming what they will see
+    // happen. Spec cross-references belong in comments like this one.
+
     // MARK: - §8.3 Rendering
 
     static let page: [SettingDefinition] = [
@@ -66,7 +77,10 @@ public enum SettingsCatalogue {
               choices: ["left", "justify"]),
         .init("page.hyphenate", .page, "Hyphenation", .flag(false), .variable("hyphens")),
         .init("page.frontMatter", .page, "Front Matter", .choice("hidden"), .structural,
-              choices: ["hidden", "metadata"], note: "Changes the DOM (§4.3)."),
+              choices: ["hidden", "metadata"],
+              // §4.3 structural.
+              note: "Shows a document's `---` header as a small table of its keys, "
+                  + "instead of hiding it."),
     ]
 
     static let body: [SettingDefinition] = [
@@ -124,11 +138,11 @@ public enum SettingsCatalogue {
               .variable("code-block-padding", unit: "em"), range: 0...3),
         .init("code.theme", .code, "Syntax Theme", .choice("auto"), .structural,
               choices: ["auto", "github", "github-dark"],
-              note: "Auto follows the page theme, which follows the system "
-                  + "appearance. Swaps a stylesheet (§4.3)."),
+              note: "Auto follows the page theme, which follows the system appearance."),
         .init("code.lineNumbers", .code, "Line Numbers", .flag(false), .structural,
-              note: "Changes the DOM (§4.3). Numbered blocks scroll rather than "
-                  + "wrap, so the gutter cannot drift from the rows."),
+              // §4.3 structural: it swaps the markup, not a property.
+              note: "Numbered code blocks scroll sideways rather than wrap, so the "
+                  + "numbers stay level with their lines."),
         .init("code.wrap", .code, "Wrapping", .choice("scroll"), .variable("code-wrap"),
               choices: ["scroll", "wrap"]),
         .init("code.tabWidth", .code, "Tab Width", .number(4), .variable("tab-size"), range: 1...8),
@@ -210,7 +224,7 @@ public enum SettingsCatalogue {
         .init("callouts.titleWeight", .callouts, "Title Weight", .number(600),
               .variable("callout-title-weight"), range: 300...900),
         .init("callouts.collapsed", .callouts, "Collapsed by Default", .flag(false),
-              .structural, note: "A collapsible callout starts closed. Changes the DOM (§4.3)."),
+              .structural, note: "A collapsible callout starts closed."),
     ]
 
     static let links: [SettingDefinition] = [
@@ -224,7 +238,8 @@ public enum SettingsCatalogue {
         // them as `.broken`, and `.wikilink.broken` out-specifies `.wikilink`,
         // so today this colour has no element to land on.
         .init("links.wiki", .links, "Wiki-link Colour", .colour(""), .variable("wiki-colour"),
-              note: "Resolved wiki-links. Every link is unresolved until the vault index ships."),
+              note: "The colour of a [[wiki-link]] that finds its file. Set a Vault Root "
+                  + "under Application for links to resolve at all."),
         // Automatic by default, like every other colour here: a frozen
         // `#c2410c` was emitted on every load and out-specified base.css's
         // fallback, which is where the appearance-aware pair now lives — it
@@ -240,7 +255,8 @@ public enum SettingsCatalogue {
         .init("images.align", .images, "Alignment", .choice("left"), .variable("image-align"),
               choices: ["left", "center"]),
         .init("images.caption", .images, "Caption from Alt Text", .flag(false), .structural,
-              note: "Changes the DOM (§4.3)."),
+              // §4.3 structural.
+              note: "Shows an image's alt text as a caption underneath it."),
         .init("images.radius", .images, "Radius", .number(0),
               .variable("image-radius", unit: "px"), range: 0...32),
         .init("images.border", .images, "Border", .colour(""), .variable("image-border")),
@@ -261,7 +277,10 @@ public enum SettingsCatalogue {
     static let footnotes: [SettingDefinition] = [
         .init("footnotes.placement", .footnotes, "Placement", .choice("endOfDocument"), .structural,
               choices: FootnotePlacement.allCases.map(\.rawValue),
-              note: "Moves elements between parents (§3.5)."),
+              // §3.5. Structural: the note moves to a different parent.
+              note: "Where each note's text appears: in a list at the end of the "
+                  + "document, under the paragraph that cites it, or out in the "
+                  + "right margin."),
         .init("footnotes.marker", .footnotes, "Marker Style", .choice("numeric"),
               .variable("footnote-marker"), choices: ["numeric", "symbol", "letter"],
               note: "The end-of-document list. After-block and margin notes are "
@@ -271,9 +290,20 @@ public enum SettingsCatalogue {
         .init("footnotes.colour", .footnotes, "Colour", .colour(""), .variable("footnote-colour")),
         .init("footnotes.marginWidth", .footnotes, "Margin Width", .number(13.5),
               .variable("footnote-margin-width", unit: "rem"), range: 6...30),
-        .init("footnotes.marginMinimum", .footnotes, "Minimum Pane Width", .number(660),
+        // 520, not 660. The stated rationale for the threshold was "a width a
+        // half-window pane actually reaches", and 660 is not one: the app's own
+        // default window is 1100 wide (`MDViewerApp.swift`), whose 50/50 split
+        // gives a 549 px preview, and even a near-maximised 1300 px window
+        // measured 649. Margin footnotes — the feature BRIEF.md describes in
+        // most detail — therefore never engaged out of the box, and the only
+        // notice was a CSS `::after` at the very end of the document. Measured
+        // on this machine; 520 clears the default split with room for the
+        // scroller.
+        .init("footnotes.marginMinimum", .footnotes, "Minimum Pane Width", .number(520),
               .variable("footnote-margin-minimum", unit: "px"), range: 400...1600,
-              note: "Below this, margin mode degrades to after-block (§3.5)."),
+              // §3.5's degradation threshold.
+              note: "Margin notes need at least this much room. In a narrower pane "
+                  + "they appear after each block instead."),
         .init("footnotes.separator", .footnotes, "Separator Rule", .flag(true),
               .variable("footnote-separator")),
         .init("footnotes.backlinks", .footnotes, "Back-links", .flag(true),
@@ -305,10 +335,14 @@ public enum SettingsCatalogue {
     } + [
         .init("typography.confirmEach", .typography, "Fix Typography Mode",
               .choice("automatic"), .local, choices: ["automatic", "confirm"],
-              note: "Automatic applies every high-confidence change at once (§6.4)."),
+              // §6.4's two modes.
+              note: "Automatic applies every clear-cut change at once. Confirm shows "
+                  + "you each one first."),
         .init("typography.highlight", .typography, "Highlight Typography",
               .flag(false), .local,
-              note: "Live marks are lexical only, and lower fidelity than the command (§6.5)."),
+              // §6.5: lexical only, so lower fidelity than §6.4's command.
+              note: "Underlines what Fix Typography would change, as you type. It "
+                  + "marks slightly less than the command itself finds."),
     ]
 
     static func note(for rule: TypographyRule) -> String? {
@@ -318,7 +352,8 @@ public enum SettingsCatalogue {
         case .normaliseCurly:
             "Off by default, so the tool never fights a deliberate choice."
         case .frontMatterQuote:
-            "Confirm by default (§6.2)."
+            // §6.2.
+            "Confirm by default: a quote in front matter is often part of the value."
         default: nil
         }
     }
@@ -328,35 +363,42 @@ public enum SettingsCatalogue {
     static let editor: [SettingDefinition] = [
         .init("editor.font", .editor, "Typeface", .choice("System Mono"), .local,
               choices: monoFontChoices,
-              note: "Fixed-pitch only: §5 keeps the source pane a monospace grid."),
+              // §5 keeps the source pane a monospace grid.
+              note: "Fixed-pitch faces only."),
         .init("editor.size", .editor, "Size", .number(13), .local, range: 9...28),
         .init("editor.lineHeight", .editor, "Line Height", .number(1.3), .local, range: 1...2.4),
         .init("editor.lineNumbers", .editor, "Line Numbers", .flag(false), .local,
-              unavailable: "Not implemented — §8.4 asks for it; the source pane draws no gutter."),
+              unavailable: "Not implemented yet — the source pane draws no line-number gutter."),
         .init("editor.softWrap", .editor, "Soft Wrap", .flag(true), .local),
         .init("editor.wrapGuide", .editor, "Wrap Guide Column", .number(0), .local, range: 0...200,
               note: "0 hides it.",
-              unavailable: "Not implemented — §8.4 asks for it; the source pane draws no guide."),
+              unavailable: "Not implemented yet — the source pane draws no wrap guide."),
         .init("editor.invisibles", .editor, "Show Invisibles", .flag(false), .local,
-              unavailable: "Not implemented — §8.4 asks for it; only a hard break is marked (§5.1)."),
+              unavailable: "Not implemented yet — of the invisible characters, only a hard "
+                + "line break is marked."),
         .init("editor.highlightLine", .editor, "Highlight Current Line", .flag(false), .local,
-              unavailable: "Not implemented — §8.4 asks for it; the caret line carries no band."),
+              unavailable: "Not implemented yet — the line holding the caret is not tinted."),
         .init("editor.syntaxTheme", .editor, "Syntax Colour Theme", .choice("system"),
               .local, choices: ["system"],
-              unavailable: "Not implemented — §8.4 asks for it; §5.1's appearance-aware "
-                + "palette is the only one."),
+              unavailable: "Not implemented yet — the source pane has one palette, and it "
+                + "follows the system appearance."),
         .init("editor.tabWidth", .editor, "Tab Width", .number(4), .local, range: 1...8),
         .init("editor.softTabs", .editor, "Insert Spaces", .flag(true), .local,
-              unavailable: "Not implemented — §8.4 asks for it; Tab inserts a tab character."),
+              unavailable: "Not implemented yet — Tab inserts a tab character."),
         .init("editor.autoPair", .editor, "Auto-pair Brackets", .flag(false), .local,
-              unavailable: "Not implemented — §8.4 asks for it; nothing closes a bracket for you."),
+              unavailable: "Not implemented yet — nothing closes a bracket for you."),
         .init("editor.spellCheck", .editor, "Spell Check", .flag(false), .local),
         // §8.4: each substitution is individually toggleable, and each is off
         // because it damages syntax-bearing text with no model of markdown.
         .init("editor.smartQuotes", .editor, "Smart Quotes", .flag(false), .local,
-              note: "Breaks link titles and reference definitions (§8.4)."),
+              // §8.4: macOS's own substitution has no model of markdown.
+              note: "macOS's own substitution. It has no idea what markdown is, and "
+                  + "breaks link titles and reference definitions; Format ▸ Fix "
+                  + "Typography does the same job safely."),
         .init("editor.smartDashes", .editor, "Smart Dashes", .flag(false), .local,
-              note: "Destroys thematic breaks and front-matter fences (§8.4)."),
+              // §8.4.
+              note: "macOS's own substitution. It turns --- into a dash, destroying "
+                  + "thematic breaks and front-matter fences."),
         .init("editor.textReplacement", .editor, "Text Replacement", .flag(false), .local),
         .init("editor.spellingCorrection", .editor, "Autocorrect", .flag(false), .local),
         .init("editor.smartInsertDelete", .editor, "Smart Insert and Delete", .flag(false), .local),
@@ -369,18 +411,26 @@ public enum SettingsCatalogue {
         .init("app.panes", .application, "Pane Arrangement", .choice("renderedLeft"), .local,
               choices: ["renderedLeft", "renderedRight"]),
         .init("app.splitRatio", .application, "Default Split", .number(0.5), .local, range: 0.2...0.8,
-              unavailable: "Not implemented — §8.5 asks for it; HSplitView keeps its own divider."),
+              unavailable: "Not implemented yet — the divider stays wherever you last "
+                + "dragged it."),
         .init("app.viewMode", .application, "Default View", .choice("split"), .local,
               choices: ["split", "sourceOnly", "renderedOnly"]),
         .init("app.syncScroll", .application, "Synchronise Scrolling", .flag(true), .local),
         .init("app.syncCaret", .application, "Follow the Caret", .flag(false), .local,
-              unavailable: "Not implemented — §8.5 asks for it; §7 syncs the viewport only."),
+              unavailable: "Not implemented yet — scrolling is synchronised, the caret is not."),
         .init("app.debounce", .application, "Preview Debounce", .number(120), .local,
-              range: 0...600, note: "Milliseconds (§4.2)."),
+              // §4.2's debounce.
+              range: 0...600,
+              note: "Milliseconds to wait after a keystroke before the preview "
+                  + "re-renders."),
         .init("app.vaultRoot", .application, "Vault Root", .text(""), .local,
-              note: "Wiki-links resolve beneath this (§9.4)."),
+              // §9.4's index root.
+              note: "[[Wiki-links]] are resolved against the markdown files beneath "
+                  + "this folder."),
         .init("app.restoreTabs", .application, "Restore Tabs on Launch", .flag(true), .local),
         .init("app.exportDirectory", .application, "Default Export Folder", .text(""), .local,
-              note: "Where §10's export opens its save panel; empty means the document's own folder."),
+              // §10.
+              note: "Where Export as HTML opens its save panel. Empty means the "
+                  + "document's own folder."),
     ]
 }

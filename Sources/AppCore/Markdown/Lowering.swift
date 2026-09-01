@@ -22,6 +22,11 @@ struct Lowering {
     /// closure because lowering runs off the main actor (§3.6) and must not
     /// reach back into the vault index itself.
     private let wiki: WikiResolver
+    /// The text as the author wrote it, by line, for `lowerTooDeep`. Not
+    /// `preprocessed.text`, which carries §3.1's filler bytes where the maths
+    /// and the wiki-links were; §3.1's offset-preservation invariant is what
+    /// makes the original addressable by the AST's own line numbers.
+    private let sourceLines: [Substring]
 
     private var spanIndex = 0
     private(set) var footnoteNumbers: [String: Int] = [:]
@@ -33,6 +38,7 @@ struct Lowering {
 
     init(
         _ preprocessed: PreprocessResult,
+        source: String,
         definitions: [FootnoteDefinition]? = nil,
         lineOffset: Int = 0,
         footnoteNumbers: [String: Int] = [:],
@@ -46,23 +52,43 @@ struct Lowering {
             preprocessed.displayMath.map { ($0.startLine, $0) }, uniquingKeysWith: { first, _ in first }
         )
         self.blankLines = preprocessed.blankLines
+        self.sourceLines = source.split(separator: "\n", omittingEmptySubsequences: false)
         self.lineOffset = lineOffset
         self.footnoteNumbers = footnoteNumbers
         self.footnoteOccurrences = footnoteOccurrences
         self.wiki = wiki
     }
 
+    /// How deep a nest of lists and blockquotes is rendered before the rest is
+    /// shown as source (§3.3).
+    ///
+    /// The render runs on a `Task.detached` (§3.6), and a cooperative-pool
+    /// thread has a **536 KB** stack against the main thread's 8 MB. Measured
+    /// on this machine against the release build: `"> " × 940` lowers,
+    /// `"> " × 960` — a **2 KB** file of legal markdown — dies on SIGBUS, and a
+    /// nested list dies between 550 and 600. The same input on the main thread
+    /// survives 6000. Nothing about the input is exotic: deeply-indented
+    /// generated output or a runaway quote chain gets there.
+    ///
+    /// The whole render pipeline descends this tree — `HTMLRenderer`,
+    /// §3.5's footnote placement, the tree's own `Equatable` and its
+    /// deallocation — so the cap is set an order of magnitude below the
+    /// shallowest measured failure rather than close to it. No real document
+    /// comes near 64: five levels of list is already unusual.
+    static let maximumDepth = 64
+
     mutating func lower(_ document: Markdown.Document) -> [Block] {
         var blocks: [Block] = []
         for child in document.children {
-            if let block = lowerBlock(child) { blocks.append(block) }
+            if let block = lowerBlock(child, depth: 0) { blocks.append(block) }
         }
         return blocks
     }
 
     // MARK: - Blocks
 
-    private mutating func lowerBlock(_ markup: Markup) -> Block? {
+    private mutating func lowerBlock(_ markup: Markup, depth: Int) -> Block? {
+        guard depth < Self.maximumDepth else { return lowerTooDeep(markup) }
         switch markup {
         case let heading as Markdown.Heading:
             return .heading(level: heading.level, inlines: lowerInlines(heading),
@@ -77,14 +103,14 @@ struct Lowering {
 
         case let list as Markdown.UnorderedList:
             return .list(ordered: false, start: 1, tight: isTight(list),
-                         items: lowerItems(Array(list.listItems)), lines: span(markup))
+                         items: lowerItems(Array(list.listItems), depth: depth), lines: span(markup))
 
         case let list as Markdown.OrderedList:
             return .list(ordered: true, start: Int(list.startIndex), tight: isTight(list),
-                         items: lowerItems(Array(list.listItems)), lines: span(markup))
+                         items: lowerItems(Array(list.listItems), depth: depth), lines: span(markup))
 
         case let quote as Markdown.BlockQuote:
-            let quoted = quote.children.compactMap { lowerBlock($0) }
+            let quoted = quote.children.compactMap { lowerBlock($0, depth: depth + 1) }
             return callout(from: quoted, lines: span(markup))
                 ?? .blockQuote(blocks: quoted, lines: span(markup))
 
@@ -100,7 +126,7 @@ struct Lowering {
         default:
             // Anything unhandled still contributes its text rather than vanishing.
             if let container = markup as? BlockMarkup {
-                let children = container.children.compactMap { lowerBlock($0) }
+                let children = container.children.compactMap { lowerBlock($0, depth: depth + 1) }
                 return children.isEmpty ? nil : .blockQuote(blocks: children, lines: span(markup))
             }
             return nil
@@ -159,19 +185,85 @@ struct Lowering {
 
     /// The list's range runs to wherever the next block begins, which can be
     /// several blank lines below its last item.
+    ///
+    /// A loop, not a recursion: this is a tail walk down `children.last`, and
+    /// as a recursion it was the frame the crash report named — one stack frame
+    /// per level of nesting, on a 536 KB cooperative-pool stack, for a walk that
+    /// carries nothing between steps.
+    ///
+    /// Bounded as well as iterative, and for a second reason: a `Markup` holds
+    /// its parent, so the node this ends on carries a chain as long as the walk
+    /// was, and releasing that chain recurses once per link. With the loop
+    /// unbounded, a 2,000-deep list still died in `_swift_release_dealloc`
+    /// after every recursion of ours had been capped. Past the cap the answer
+    /// is approximate, and all it decides is §3.3's list tightness — a CSS
+    /// margin, in a list nobody can read anyway.
     private func lastContentLine(_ markup: Markup) -> Int {
-        if let last = Array(markup.children).last { return lastContentLine(last) }
-        return markup.range?.upperBound.line ?? 0
+        var node = markup
+        var depth = 0
+        while depth < Self.maximumDepth, let last = Array(node.children).last {
+            node = last
+            depth += 1
+        }
+        return node.range?.upperBound.line ?? 0
     }
 
-    private mutating func lowerItems(_ items: [Markdown.ListItem]) -> [ListItem] {
+    /// The subtree at `maximumDepth`, as the source the author wrote.
+    ///
+    /// Nothing below the cap is *walked*, deliberately. `Markup` is a value
+    /// holding `_MarkupData`, and that holds its parent — so materialising a
+    /// node 5,000 levels down builds a 5,000-long chain of parents, and
+    /// releasing it recurses once per link. Measured after the depth cap alone
+    /// was in place: `"> " × 5000` still died on the cooperative pool, in
+    /// `_swift_release_dealloc`, with no frame of ours on the stack. Slicing
+    /// the source instead touches the AST once, for its line range.
+    ///
+    /// So the content survives verbatim, as markdown rather than as rendered
+    /// blocks, and the callout says why where the reader is looking —
+    /// `warnings` reaches no surface in the app, so a warning on its own would
+    /// be a silent truncation.
+    private mutating func lowerTooDeep(_ markup: Markup) -> Block? {
+        let lines = span(markup)
+        guard let source = sourceText(for: markup), !source.isEmpty else { return nil }
+        warnings.append(
+            "Nesting deeper than \(Self.maximumDepth) levels was shown as source, not rendered.")
+        return .callout(
+            kind: .warning,
+            title: [.text("Nesting too deep to render")],
+            collapsed: nil,
+            blocks: [
+                .paragraph(inlines: [.text("""
+                    This part of the document is nested more than \(Self.maximumDepth) levels \
+                    deep, past what the renderer will descend. It is shown below as you wrote \
+                    it; nothing has been dropped.
+                    """)], lines: lines),
+                .codeBlock(language: nil, code: source, lines: lines),
+            ],
+            lines: lines)
+    }
+
+    /// The author's own lines for a node, by the line numbers §3.1 preserves.
+    private func sourceText(for markup: Markup) -> String? {
+        guard let range = markup.range, !sourceLines.isEmpty else { return nil }
+        let start = max(1, range.lowerBound.line)
+        var end = range.upperBound.line
+        // cmark's upper bound is exclusive, as in `span`.
+        if range.upperBound.column <= 1, end > start { end -= 1 }
+        guard start <= sourceLines.count, end >= start else { return nil }
+        return sourceLines[(start - 1)..<min(end, sourceLines.count)].joined(separator: "\n")
+    }
+
+    private mutating func lowerItems(_ items: [Markdown.ListItem], depth: Int) -> [ListItem] {
         items.map { item in
             let checkbox: ListItem.Checkbox? = switch item.checkbox {
             case .checked: .checked
             case .unchecked: .unchecked
             case nil: nil
             }
-            return ListItem(checkbox: checkbox, blocks: item.children.compactMap { lowerBlock($0) })
+            // The item itself is a level: `- a` nested in `- b` is two frames
+            // of `lowerBlock`, not one.
+            return ListItem(checkbox: checkbox,
+                            blocks: item.children.compactMap { lowerBlock($0, depth: depth + 1) })
         }
     }
 

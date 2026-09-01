@@ -35,6 +35,19 @@ public struct SettingsView: View {
                         ForEach(SettingsCatalogue.definitions(in: group), id: \.key) { definition in
                             SettingRow(definition: definition, tab: tab)
                         }
+                        // §8.2: "An in-progress edit is committed to the
+                        // document it was made against before the switch, never
+                        // carried across." Nothing enforced that: a row's
+                        // `tab` is recomputed from `workspace.activeTab` on
+                        // every render, while `NumberControl`'s typed text is
+                        // `@State` keyed by nothing at all — so typing 99 under
+                        // "This document — one.md", pressing ⌘2 (which works
+                        // while the Settings window is key) and then blurring
+                        // wrote the value to *two.md*. Verified in the running
+                        // app: `documents.json` gained `two.md` and `one.md`
+                        // got nothing. Keying the rows by tab makes the switch
+                        // a disappearance, which each control commits into.
+                        .id(tab?.id)
                     } footer: {
                         if !group.isOverridable {
                             Text("\(group.label) settings apply to the whole application.")
@@ -353,7 +366,8 @@ private struct NumberControl: View {
     var body: some View {
         HStack(spacing: 8) {
             if let range = definition.range {
-                Slider(value: Binding(get: { number }, set: { value = .number(constrained($0)) }),
+                Slider(value: Binding(get: { number },
+                                      set: { value = .number(definition.constrained($0)) }),
                        in: range)
                     .frame(width: 130)
             }
@@ -367,14 +381,29 @@ private struct NumberControl: View {
                 // back would create a per-document override for every number
                 // row the reader merely *looked* at (§8.2).
                 .onChange(of: text) { _, typed in
-                    guard let typed = Double(typed),
-                          definition.range?.contains(typed) ?? true,
-                          constrained(typed) != number
+                    guard let write = NumberEdit.typing(typed, current: number,
+                                                        definition: definition)
                     else { return }
-                    value = .number(constrained(typed))
+                    value = .number(write)
                 }
                 .onChange(of: editing) { _, focused in if !focused { commit() } }
                 .onSubmit { commit() }
+                // The tab switch: this row is going away, and the edit belongs
+                // to the document it was made against (§8.2). `self` here is
+                // the struct as it was rendered *for that document*, so the
+                // binding it commits through still points at it.
+                .onDisappear { commit() }
+            // §8.2's own sketch renders the unit — `[ 16 ] pt` — and the
+            // catalogue has known it all along: `SettingsCSS` was the only
+            // reader. Three of the Footnotes rows are three different units
+            // shown as three bare numbers, and "Content Width 42" is
+            // unguessable (42 rem).
+            if case .variable(_, let unit) = definition.effect, !unit.isEmpty {
+                Text(unit)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, alignment: .leading)
+            }
         }
         .onChange(of: number, initial: true) { _, n in
             // Resync unless this field is *itself* what moved the value —
@@ -384,25 +413,23 @@ private struct NumberControl: View {
             // showing the old number, and `commit()` on losing focus wrote that
             // stale number back over the drag. Since M6 persists a document's
             // overrides, that reverted a setting on disk, not just on screen.
-            guard !editing || constrained(Double(text) ?? .nan) != n else { return }
+            guard !editing || definition.constrained(Double(text) ?? .nan) != n else { return }
             text = SettingsCSS.format(n)
         }
     }
 
     private func commit() {
-        let clamped = constrained(Double(text) ?? number)
-        // Same rule as above: tabbing through a field is not an edit.
-        if clamped != number { value = .number(clamped) }
-        text = SettingsCSS.format(clamped)
-    }
-
-    /// Sliders over integral ranges should not produce 599.7 for a font weight.
-    private func constrained(_ n: Double) -> Double {
-        guard let range = definition.range else { return n }
-        let bounded = min(max(n, range.lowerBound), range.upperBound)
-        return range.upperBound - range.lowerBound >= 20
-            ? bounded.rounded()
-            : (bounded * 100).rounded() / 100
+        // Tabbing through a field is not an edit, and neither is blurring one
+        // that still shows the value it was seeded with — so the field goes
+        // back to displaying the setting rather than a rounded reading of it.
+        guard let write = NumberEdit.blurring(Double(text) ?? number, current: number,
+                                              definition: definition)
+        else {
+            text = SettingsCSS.format(number)
+            return
+        }
+        value = .number(write)
+        text = SettingsCSS.format(write)
     }
 }
 

@@ -108,35 +108,69 @@ public final class Workspace {
     /// Deduplication is required, not a nicety (§9.5).
     @discardableResult
     public func open(_ url: URL, at index: Int? = nil) -> TabModel? {
-        if let existing = existingTab(for: url) {
-            activeTabID = existing.id
-            return existing
-        }
         do {
-            let tab = TabModel(document: try Document.open(url))
-            insert(tab, at: index, activate: true)
-            noteRecent(url)
-            return tab
+            return try opening(url, at: index)
         } catch {
             alert = .message(error.localizedDescription)
             return nil
         }
     }
 
+    /// The open itself, with the failure left for the caller to present: one
+    /// file's failure is an alert, several files' failures are one alert.
+    private func opening(_ url: URL, at index: Int?) throws -> TabModel {
+        if let existing = existingTab(for: url) {
+            activeTabID = existing.id
+            return existing
+        }
+        let tab = TabModel(document: try Document.open(url))
+        insert(tab, at: index, activate: true)
+        noteRecent(url)
+        return tab
+    }
+
     /// Finder can hand over several files at once. They open in the order
     /// given, with the first becoming active (§9.5).
+    ///
+    /// Failures are collected rather than assigned one at a time: `alert` is a
+    /// single slot, and writing into it inside the loop meant the reader was
+    /// told about the *last* failure only. Verified with three files, two of
+    /// them unreadable: one alert, naming the second, and the first file's
+    /// absence from the tab strip was the only sign it had not opened. A mixed
+    /// Finder drag reaches this path with no type filtering at all
+    /// (`Drops.swift`), so several failures at once is ordinary.
     public func open(_ urls: [URL], at index: Int? = nil) {
         var insertion = index
         var first: TabModel?
+        var failures: [(name: String, reason: String)] = []
         for url in urls {
             let count = tabs.count
-            guard let tab = open(url, at: insertion) else { continue }
-            if first == nil { first = tab }
-            // Only a newly created tab advances the drop position; an
-            // already-open file was merely focused.
-            if tabs.count > count, insertion != nil { insertion! += 1 }
+            do {
+                let tab = try opening(url, at: insertion)
+                if first == nil { first = tab }
+                // Only a newly created tab advances the drop position; an
+                // already-open file was merely focused.
+                if tabs.count > count, insertion != nil { insertion! += 1 }
+            } catch {
+                failures.append((url.lastPathComponent, error.localizedDescription))
+            }
         }
         if let first { activeTabID = first.id }
+        report(failures)
+    }
+
+    private func report(_ failures: [(name: String, reason: String)]) {
+        switch failures.count {
+        case 0:
+            break
+        case 1:
+            alert = .message(failures[0].reason)
+        default:
+            alert = .notice(
+                title: "\(failures.count) files couldn’t be opened",
+                detail: failures.map { "“\($0.name)” — \($0.reason)" }
+                    .joined(separator: "\n"))
+        }
     }
 
     private func noteRecent(_ url: URL) {
@@ -156,6 +190,11 @@ public final class Workspace {
         let document = Document()
         document.untitledName = nextUntitledName()
         let tab = TabModel(document: document)
+        // §1's definition of done is "⌘N, type, ⌘S", and that sequence
+        // produced nothing: pressing ⌘N with the preview in front left focus
+        // in the preview, so every keystroke went to a web view showing
+        // "Nothing to preview yet." (§11).
+        tab.wantsEditorFocus = true
         insert(tab, at: nil, activate: true)
         return tab
     }

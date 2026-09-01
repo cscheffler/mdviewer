@@ -113,6 +113,20 @@ struct DocumentPane: View {
             tab.recountSuggestions(rules: settings.typographyRules,
                                    ignores: TypographyActions.ignores(for: tab, in: settings))
         }
+        // §6.5's count is per document, and this pane is deliberately *not*
+        // keyed by `tab.id` (see `RootView`) — so the value `.onChange(of:
+        // revision)` remembers is shared across tabs, and every freshly loaded
+        // document has `revision == 0`. A tab that was not active when the pane
+        // appeared therefore never recounted: verified in the running app, a
+        // restored session's second tab read "0 typography suggestions" with
+        // the toolbar control disabled while the live red marks were plainly
+        // visible in the source pane, and Fix Typography then reported "8
+        // changes". §6.5 promises "a live count, which doubles as the fix-all
+        // control".
+        .onChange(of: tab.id, initial: true) { _, _ in
+            tab.recountSuggestions(rules: settings.typographyRules,
+                                   ignores: TypographyActions.ignores(for: tab, in: settings))
+        }
         // A rule the reader turned off changes what would be marked, and so
         // what the toolbar is offering to fix.
         .onChange(of: settings.typographyRules) { _, _ in

@@ -20,7 +20,7 @@ public enum MarkdownPipeline {
         // export, and making §6's whole flow invisible (§3.2).
         let document = Markdown.Document(parsing: pre.text, options: .disableSmartOpts)
 
-        var lowering = Lowering(pre, wiki: wiki)
+        var lowering = Lowering(pre, source: source, wiki: wiki)
         var blocks = lowering.lower(document)
         var warnings = lowering.warnings
 
@@ -120,6 +120,7 @@ public enum MarkdownPipeline {
                 let subDocument = Markdown.Document(parsing: sub.text, options: .disableSmartOpts)
                 var subLowering = Lowering(
                     sub,
+                    source: definition.body,
                     definitions: pre.footnoteDefinitions,
                     lineOffset: definition.originLine - 1,
                     footnoteNumbers: numbers,
@@ -139,9 +140,30 @@ public enum MarkdownPipeline {
         // index noted on the way down would point at the wrong child.
         var out = blocks
         var placed = Set<String>()
-        for _ in 0...pre.footnoteDefinitions.count {
+        for pass in 0...pre.footnoteDefinitions.count {
             let pending = firstReferences(in: out).filter { !placed.contains($0.id) }
             guard !pending.isEmpty else { break }
+            // §3.5 puts a note's aside inside the block that cites it, so a
+            // chain of notes each citing the next nests one level per link —
+            // and everything downstream descends this tree: `HTMLRenderer`,
+            // `scan`, `inject`, and the tree's own deallocation. Measured on the
+            // release build: 1,500 chained notes, a 72 KB file, died on the
+            // cooperative pool's 536 KB stack (§3.6). Past the same cap
+            // `Lowering` uses, the rest are placed flat at the end of the
+            // document — which is where §3.5's `endOfDocument` mode puts every
+            // note anyway, so nothing is lost but the position.
+            guard pass < Lowering.maximumDepth else {
+                for definition in pre.footnoteDefinitions where !placed.contains(definition.id) {
+                    guard let body = bodies[definition.id] else { continue }
+                    placed.insert(definition.id)
+                    out.append(.footnoteDefinition(
+                        id: definition.id, number: numbers[definition.id] ?? 0, blocks: body,
+                        lines: LineSpan(definition.originLine, definition.originLine)))
+                }
+                warnings.append(
+                    "Footnotes nested more than \(Lowering.maximumDepth) deep were placed at the end.")
+                break
+            }
             var asides: [Int: [(path: ArraySlice<BlockStep>, aside: Block)]] = [:]
             for reference in pending {
                 guard let body = bodies[reference.id] else { continue }

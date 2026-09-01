@@ -43,10 +43,13 @@ public enum TypographyActions {
         }
         var record = tab.recordID.flatMap { records.record(id: $0) }
             ?? records.claim(
-                url: url, text: tab.document.text, overrides: tab.settingOverrides,
+                url: url, text: Persistence.onDiskText(for: tab, at: url),
+                overrides: tab.settingOverrides,
                 preferring: tab.recordID,
                 // The buffer may hold unsaved work; §9.2 refreshes a
-                // fingerprint on open and on save, and this is neither.
+                // fingerprint on open and on save, and this is neither — and a
+                // record *created* here would otherwise be fingerprinted
+                // against text that has never been on disk.
                 refreshingFingerprint: false
             )
         tab.recordID = record.id
@@ -66,6 +69,7 @@ public enum TypographyActions {
         _ substitutions: [Substitution], to tab: TabModel,
         actionName: String, selecting: NSRange? = nil
     ) -> Bool {
+        let substitutions = current(substitutions, in: tab.document.text)
         guard !substitutions.isEmpty else { return false }
         let edits = substitutions.map {
             TextEdit(range: NSRange(location: $0.range.lowerBound, length: $0.range.count),
@@ -77,6 +81,29 @@ public enum TypographyActions {
                                            selecting: after, wasSelecting: before)
         if done { tab.selectedRange = after }
         return done
+    }
+
+    /// Drops any substitution whose range no longer holds the character it was
+    /// computed from.
+    ///
+    /// A `Substitution` is an absolute UTF-16 range plus the text that was
+    /// there, and everything that produces one — the confirm walk (§6.4), the
+    /// popover, ⌃⌘⏎ — can be separated from the buffer it measured by §9.3's
+    /// silent reload. `Document.perform` bounds-checks but cannot content-check:
+    /// it is handed `TextEdit`s, which carry no record of what they expected to
+    /// replace. So the check belongs here, where `original` still exists.
+    /// Verified: without it, a reload under an open confirm sheet committed
+    /// three "changes" into text that had never contained the characters they
+    /// were computed from.
+    static func current(_ substitutions: [Substitution], in text: String) -> [Substitution] {
+        guard !substitutions.isEmpty else { return [] }
+        let units = text as NSString
+        return substitutions.filter { substitution in
+            let range = NSRange(location: substitution.range.lowerBound,
+                                length: substitution.range.count)
+            guard range.location >= 0, NSMaxRange(range) <= units.length else { return false }
+            return units.substring(with: range) == substitution.original
+        }
     }
 
     /// Where a selection ends up once the edits under and before it change

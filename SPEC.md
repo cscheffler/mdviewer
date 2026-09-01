@@ -723,8 +723,13 @@ scroll view. SwiftUI contributes no Find menu, so the app supplies its own
 chain with the action in the sender's tag; without them nothing could open the
 bar at all. This is navigation, not formatting — the brief excluded formatting
 toolbars and insert-widgets — and a tool targeting 10,000-line documents needs
-some way to move around one. ⌘F in the preview routes to
-`WKWebView.find(_:configuration:)`. A heading outline is out of scope for v1.
+some way to move around one. Find covers the **source pane only**: the menu
+items are disabled in Rendered Only, where no `NSTextView` exists to answer
+them. (This paragraph previously claimed ⌘F in the preview routes to
+`WKWebView.find(_:configuration:)`. It never did — the whole-app review found
+an enabled menu item with nothing behind it — so the claim is withdrawn rather
+than left standing. Searching rendered text is a real gap, deferred, not a
+non-goal.) A heading outline is out of scope for v1.
 
 ### 5.1 Highlighting rules
 

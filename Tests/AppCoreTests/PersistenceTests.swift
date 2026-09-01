@@ -504,6 +504,172 @@ struct DocumentExternalChangeTests {
         #expect(tab.document.isDirty == false)
     }
 
+    /// The seam between §9.3's reload and §6.4's undo stack, and the worst
+    /// defect the whole-app review found.
+    ///
+    /// Verified in the running app on HEAD 2d34b11: one typography fix, ⌘S,
+    /// an external rewrite, the silent reload §9.3 promises — then one ⌘Z, and
+    /// `BRAND NEW CONTENT FROM ANOTHER EDITOR` became
+    /// `BRAND NEW CONTENT F"OM ANOTHER EDITOR`. The inverse edit landed at its
+    /// old offset in text it had never touched, `Document.perform` bounds-checks
+    /// but cannot content-check, and the tab was left dirty — so the next ⌘S
+    /// wrote the corruption over a file somebody else had just written.
+    @Test("Undo after a silent reload cannot replay an edit into the new text")
+    func undoAfterReloadCannotCorrupt() async {
+        let scratch = Scratch()
+        let url = scratch.write("typo.md", "He said \"hello\" and then left.\n")
+        let wired = Wired(store: scratch.store)
+        let tab = wired.workspace.open(url)!
+
+        // The edit must be shown to have *landed*: the first attempt at this
+        // test passed against the broken code because the action under it made
+        // no edit and registered no undo, so there was nothing to replay.
+        TypographyActions.fixTypography(tab, settings: wired.settings, in: wired.workspace)
+        let fixed = "He said \u{201C}hello\u{201D} and then left.\n"
+        #expect(tab.document.text == fixed, "the edit never happened")
+        #expect(tab.document.undoManager.canUndo, "no undo entry was registered")
+        #expect(wired.workspace.save(tab))
+
+        let replacement = "BRAND NEW CONTENT FROM ANOTHER EDITOR line 00\n"
+        scratch.externalSave(url, replacement)
+        await settle { tab.document.text == replacement }
+        #expect(tab.document.isDirty == false, "the silent reload left the buffer dirty")
+
+        tab.document.undoManager.undo()
+
+        // §2.4: "a reload costs one undo step". One step back is the whole
+        // previous buffer — never the new text with an old edit replayed into
+        // it, which is what every character of `replacement` surviving asserts.
+        #expect(tab.document.text == fixed,
+                "one undo produced \(tab.document.text.debugDescription)")
+        #expect(tab.document.isDirty,
+                "the buffer no longer matches the file, so the dot must light (§9.3)")
+        #expect(tab.document.undoManager.canUndo == false,
+                "an entry addressing the discarded buffer survived it")
+
+        tab.document.undoManager.redo()
+        #expect(tab.document.text == replacement, "redo did not restore the reloaded file")
+        #expect(tab.document.isDirty == false)
+    }
+
+    /// `.attrib` fires for a `touch` or a `chmod`, and one `replaceItemAt` can
+    /// deliver several events — none of which means the bytes changed. Since
+    /// §2.4 now takes the undo stack with the buffer, an unnecessary reload
+    /// would quietly cost the reader every step of their history.
+    @Test("An event that does not change the file leaves the buffer and its history alone")
+    func aRedundantReloadChangesNothing() {
+        let scratch = Scratch()
+        let url = scratch.write("steady.md", "He said \"hello\" and then left.\n")
+        let wired = Wired(store: scratch.store)
+        let tab = wired.workspace.open(url)!
+        TypographyActions.fixTypography(tab, settings: wired.settings, in: wired.workspace)
+        #expect(wired.workspace.save(tab))
+        let fixed = tab.document.text
+        let revision = tab.document.revision
+
+        wired.persistence.reload(tab)           // what a `touch` produces
+
+        #expect(tab.document.text == fixed)
+        #expect(tab.document.revision == revision, "the buffer was replaced for nothing")
+        #expect(tab.document.undoManager.canUndo, "the undo history was thrown away")
+        tab.document.undoManager.undo()
+        #expect(tab.document.text == "He said \"hello\" and then left.\n",
+                "undo no longer reaches the reader's own edit")
+    }
+
+    /// §9.3 has exactly two states for a filesystem with many. A failed read
+    /// meant "gone": `chmod 000` produced the struck-through tab and "The file
+    /// for this document is no longer there" about a file sitting in plain
+    /// view — and while that banner is up ⌘S is diverted to Save As, steering
+    /// the reader into writing a duplicate, when an atomic write over a
+    /// mode-000 file succeeds.
+    @Test("A file that cannot be read is not a file that is gone")
+    func anUnreadableFileIsNotDetached() throws {
+        let scratch = Scratch()
+        let url = scratch.write("locked.md", "still right there\n")
+        let wired = Wired(store: scratch.store)
+        let tab = wired.workspace.open(url)!
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644],
+                                                       ofItemAtPath: url.path) }
+        wired.persistence.reload(tab)               // what the `.attrib` event does
+
+        #expect(tab.isDetached == false, "the app said a file that is there is gone")
+        #expect(tab.isUnreadable, "nothing told the reader why the file did not load")
+        #expect(tab.document.text == "still right there\n")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        wired.persistence.reload(tab)
+        #expect(tab.isUnreadable == false, "the tab never recovered")
+    }
+
+    /// §9.2's fingerprint exists so per-document settings survive a rename.
+    /// A record *created* by a first override took its fingerprint from the
+    /// live buffer — and tweaking the rendering while drafting is exactly when
+    /// that buffer is unsaved, so the fingerprint described text that had never
+    /// been on disk and the rename survival it was for was quietly disarmed.
+    @Test("An override made over unsaved text fingerprints the file, not the buffer")
+    func overrideFingerprintsWhatIsOnDisk() {
+        let scratch = Scratch()
+        let onDisk = sampleDocument("On disk")
+        let url = scratch.write("draft.md", onDisk)
+        let wired = Wired(store: scratch.store)
+        let tab = wired.workspace.open(url)!
+        tab.document.replaceText(sampleDocument("Completely different, unsaved"),
+                                 markingDirty: true)
+
+        wired.settings.set("body.size", .number(11), scope: .document, for: tab)
+
+        let record = tab.recordID.flatMap { wired.persistence.records.record(id: $0) }
+        #expect(record != nil, "§9.2 step 3: a first override creates a record")
+        #expect(record?.fingerprint == Fingerprint.compute(onDisk),
+                "the record was fingerprinted against text that was never on disk")
+    }
+
+    /// §6.4's sheet is showing before/after previews read out of the live
+    /// document, so a reload under it makes every one of them fiction — and the
+    /// reader goes on answering questions about text that is no longer there.
+    @Test("A reload takes down an open confirm walk")
+    func reloadDismissesTheConfirmWalk() async {
+        let scratch = Scratch()
+        let url = scratch.write("walk.md", "He said \"hello\" -- and then left.\n")
+        let wired = Wired(store: scratch.store)
+        let tab = wired.workspace.open(url)!
+        wired.settings.set("typography.confirmEach", .choice("confirm"), scope: .global, for: nil)
+
+        TypographyActions.fixTypography(tab, settings: wired.settings, in: wired.workspace)
+        #expect(wired.workspace.typographySession != nil, "the walk never opened")
+
+        scratch.externalSave(url, "Some entirely unrelated prose.\n")
+        await settle { tab.document.text.contains("unrelated") }
+
+        #expect(wired.workspace.typographySession == nil,
+                "the sheet stayed up over a document it no longer describes")
+    }
+
+    /// The same root cause seen from the banner: `Reload and Discard Mine` sits
+    /// inches from `Keep Mine`, appears while the reader is typing, and was the
+    /// only single unconfirmed gesture in the app that destroyed unsaved text.
+    @Test("Reload and Discard Mine is recoverable in one undo step")
+    func discardingMineIsUndoable() async {
+        let scratch = Scratch()
+        let url = scratch.write("watched.md", "on disk\n")
+        let wired = Wired(store: scratch.store)
+        let tab = wired.workspace.open(url)!
+        tab.document.replaceText("an afternoon of unsaved work\n", markingDirty: true)
+
+        scratch.externalSave(url, "what somebody else typed\n")
+        await settle { tab.externalChange != nil }
+        wired.persistence.reload(tab)                       // the banner's button
+        #expect(tab.document.text == "what somebody else typed\n")
+
+        tab.document.undoManager.undo()
+        #expect(tab.document.text == "an afternoon of unsaved work\n",
+                "the discarded buffer was unrecoverable")
+        #expect(tab.document.isDirty, "the recovered text differs from the file")
+    }
+
     @Test("A deleted file detaches the tab without touching the buffer")
     func deletionDetachesTheTab() async {
         let scratch = Scratch()
@@ -593,6 +759,64 @@ struct SessionTests {
                 "restored work must be dirty, or ⌘W will discard it silently")
         // The file itself was not touched.
         #expect((try? String(contentsOf: url, encoding: .utf8)) == "on disk\n")
+    }
+
+    /// §9.3's crash-safe restore, and the half of the deep-nesting crash that
+    /// the depth cap does not cover: *any* crash in the render path takes the
+    /// app down mid-render, and restore then reopens the tab that did it.
+    /// Verified end to end on HEAD 2d34b11 — the app died, and two relaunches
+    /// died the same way, with another tab's unsaved draft correct on disk and
+    /// unreachable behind the loop.
+    @Test("A document that was being rendered when the app died comes back unrendered")
+    func aRenderThatNeverReturnedSuspendsThatTabOnly() async {
+        let scratch = Scratch()
+        let poison = scratch.write("poison.md", "# Whatever killed the renderer\n")
+        let ordinary = scratch.write("ordinary.md", "# Perfectly fine\n")
+
+        // The run that died: two tabs, one of them mid-render when it ended.
+        let first = Wired(store: scratch.store)
+        let doomed = first.workspace.open(poison)!
+        first.workspace.open(ordinary)
+        doomed.renderBreadcrumb?(true)                  // entering the pipeline
+        first.persistence.flushOnQuit()                 // …and the process ends there
+
+        let second = Wired(store: scratch.store)
+        second.persistence.restore(into: second.workspace)
+
+        let restored = second.tabs.first { $0.document.url?.lastPathComponent == "poison.md" }
+        let other = second.tabs.first { $0.document.url?.lastPathComponent == "ordinary.md" }
+        #expect(restored?.renderSuspended == true, "the app would die on this tab again")
+        #expect(restored?.document.text == "# Whatever killed the renderer\n",
+                "the text is what the reader came back for")
+        #expect(other?.renderSuspended == false, "an innocent tab lost its preview")
+
+        restored?.scheduleRender(debounce: .zero)
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(restored?.rendered == nil, "the render it died on was attempted anyway")
+
+        // And the breadcrumb is not sticky: it describes the last run only.
+        #expect(second.persistence.breadcrumb.suspects().isEmpty)
+        let third = Wired(store: scratch.store)
+        third.persistence.restore(into: third.workspace)
+        #expect(third.tabs.allSatisfy { !$0.renderSuspended },
+                "a tab suspended once stays suspended for ever")
+    }
+
+    /// The breadcrumb is only worth anything if a render that *returns* takes
+    /// it away again — otherwise the first document ever opened is suspended
+    /// at every launch afterwards.
+    @Test("A render that comes back leaves no breadcrumb")
+    func aCompletedRenderClearsTheBreadcrumb() async {
+        let scratch = Scratch()
+        let url = scratch.write("fine.md", "# Renders fine\n")
+        let wired = Wired(store: scratch.store)
+        let tab = wired.workspace.open(url)!
+
+        tab.scheduleRender(debounce: .zero)
+        await settle { tab.rendered != nil }
+        #expect(wired.persistence.breadcrumb.suspects().isEmpty,
+                "a completed render left \(wired.persistence.breadcrumb.suspects())")
+        #expect(!FileManager.default.fileExists(atPath: scratch.store.renderingFile.path))
     }
 
     /// The clean quit: ⌘Q an instant after a keystroke, with the debounce still

@@ -13,6 +13,9 @@ public struct AppStore: Sendable {
     public var documentsFile: URL { root.appendingPathComponent("documents.json") }
     public var sessionFile: URL { root.appendingPathComponent("session.json") }
     public var draftsDirectory: URL { root.appendingPathComponent("drafts", isDirectory: true) }
+    /// §9.3's crash-safe restore breadcrumb — present only while a render is
+    /// in flight, so its existence at launch means one did not come back.
+    public var renderingFile: URL { root.appendingPathComponent("rendering.json") }
 
     public init(root: URL) {
         self.root = root

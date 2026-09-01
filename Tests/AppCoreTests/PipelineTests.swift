@@ -507,6 +507,90 @@ struct PipelineTests {
         #expect(html("Text <metadata x> here.\n").contains("<metadata x>"))
     }
 
+    // MARK: - Depth (§3.3, §3.6)
+
+    /// How deep the render tree goes. Safe to recurse on precisely because the
+    /// thing under test bounds it.
+    private func depth(of blocks: [Block]) -> Int {
+        blocks.reduce(0) { deepest, block in
+            let below: Int = switch block {
+            case .blockQuote(let children, _), .callout(_, _, _, let children, _),
+                 .footnoteDefinition(_, _, let children, _):
+                depth(of: children)
+            case .list(_, _, _, let items, _):
+                items.reduce(0) { max($0, depth(of: $1.blocks)) }
+            default:
+                0
+            }
+            return max(deepest, below + 1)
+        }
+    }
+
+    /// A 2 KB file of legal markdown killed the app outright, and then killed
+    /// it again on every relaunch, because §9.3 restored the tab that had done
+    /// it. The render runs on a `Task.detached` (§3.6) whose stack is 536 KB
+    /// against the main thread's 8 MB; measured on the release build,
+    /// `"> " × 960` died on SIGBUS and a 600-deep list died with it.
+    ///
+    /// Asserted as a *bound* rather than by rendering something deep enough to
+    /// crash: a stack overflow takes the whole test process with it, and a test
+    /// that cannot fail without also cancelling the run is not much of a test.
+    /// 1,000 levels is deep enough to make the bound meaningful and shallow
+    /// enough to survive the main thread's stack while it is being measured.
+    @Test("Nesting is bounded, and what is past the bound is kept")
+    func deepNestingIsBounded() {
+        let inner = "the innermost line of all"
+        let result = MarkdownPipeline.render(String(repeating: "> ", count: 1000) + inner + "\n")
+
+        #expect(depth(of: result.tree) <= Lowering.maximumDepth + 2,
+                "the tree went \(depth(of: result.tree)) deep")
+        // Not merely bounded: the author's text is still there, as source.
+        #expect(result.html.contains(inner), "the content past the cap was dropped")
+        #expect(result.warnings.contains { $0.contains("Nesting deeper") })
+    }
+
+    /// The other shape of the same crash, and the one the reviewer reproduced:
+    /// an indented list. Every item has to survive, at every level.
+    @Test("A list nested past the cap keeps every item")
+    func deepListKeepsItsItems() {
+        let source = (0..<300).map { String(repeating: " ", count: $0 * 2) + "- item \($0)" }
+            .joined(separator: "\n") + "\n"
+        let result = MarkdownPipeline.render(source)
+
+        #expect(depth(of: result.tree) <= Lowering.maximumDepth + 2)
+        for item in ["item 0", "item 40", "item 299"] {
+            #expect(result.html.contains(item), "\(item) was lost")
+        }
+    }
+
+    /// The bound has to hold where the crash actually happened — on the
+    /// cooperative pool, not the main thread (§3.6). This is `scheduleRender`'s
+    /// own shape, and without the cap it does not fail: it kills the process.
+    @Test("A deeply nested document renders on the render task's own stack")
+    func deepNestingSurvivesOffMainActor() async {
+        let source = String(repeating: "> ", count: 1000) + "text\n"
+        let result = await Task.detached(priority: .userInitiated) {
+            MarkdownPipeline.render(source)
+        }.value
+        #expect(!result.blocks.isEmpty)
+    }
+
+    /// §3.5 nests a note's aside inside the block citing it, so notes that cite
+    /// each other in a chain nest one level per link — the same crash by a
+    /// different door, at 1,500 links in a 72 KB file.
+    @Test("Footnotes chained past the cap are placed at the end, not lost")
+    func chainedFootnotesArePlacedFlat() {
+        var source = "Start[^0]\n\n"
+        for i in 0..<200 { source += "[^\(i)]: note \(i) continues in [^\(i + 1)]\n\n" }
+        source += "[^200]: the last note\n"
+        let result = MarkdownPipeline.render(source)
+
+        #expect(depth(of: result.tree) <= Lowering.maximumDepth + 2,
+                "the tree went \(depth(of: result.tree)) deep")
+        #expect(result.html.contains("the last note"), "the tail of the chain was dropped")
+        #expect(result.html.contains("note 100 continues in"))
+    }
+
     /// SPEC 4.2: identity is the content hash, never the line — otherwise
     /// pressing Return re-keys every block below the caret.
     @Test("Inserting a line at the top changes no block's key")

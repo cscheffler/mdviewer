@@ -63,7 +63,24 @@ body {
 }
 body { background: var(--page-background, transparent); color: var(--page-foreground, inherit); }
 
-#content { max-width: var(--measure); }
+/* Centred, not pinned left. The measure is a reading-comfort limit, and with
+   no `margin-inline` the column sat hard against the left padding with the
+   rest of the window empty: measured against a real app-produced export,
+   296 px of empty gutter at 1000 px (30%) and 808 px at 1512 px (53%). The
+   print block below already removes the cap for exactly this reason — "the
+   column would otherwise sit in the top-left" — and the same condition was
+   left unfixed on screen, where Rendered Only and the export both live. In
+   Split the pane is narrower than the measure, so this changes nothing. */
+#content { max-width: var(--measure); margin-inline: auto; }
+#footnotes:not(:empty) { margin-inline: auto; }
+/* Except in margin mode: `#margin-notes` is pinned to the body's padding box
+   (see below), so a centred column would open a gap between a reference and
+   the note standing beside it. Degraded panes render the notes after each
+   block instead, and centre like anything else. */
+body[data-footnotes="margin"]:not([data-footnote-degraded="1"]) #content,
+body[data-footnotes="margin"]:not([data-footnote-degraded="1"]) #footnotes:not(:empty) {
+  margin-inline: 0;
+}
 
 h1, h2, h3, h4, h5, h6 {
   font-family: var(--heading-font, var(--body-font));

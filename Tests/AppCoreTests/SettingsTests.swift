@@ -3,6 +3,82 @@ import Foundation
 import Testing
 @testable import AppCore
 
+// MARK: - §8.2 The number field
+
+@Suite("Number fields and what counts as an edit (§8.2)")
+struct NumberEditTests {
+    private var numeric: [SettingDefinition] {
+        SettingsCatalogue.all.filter { $0.value.number != nil }
+    }
+
+    /// §8.2: "Editing a field while 'This document' is selected creates an
+    /// override; it never silently edits the global default" — and the
+    /// converse, which is what broke: *not* editing must create nothing.
+    ///
+    /// Opening the Settings window seeds every field with its current value,
+    /// which is a change to the field's text. Verified twice from a clean store
+    /// on HEAD 2d34b11: clicking "Footnotes" in the sidebar and nothing else
+    /// wrote `{"footnotes.marginWidth": 14}` — the default is 13.5 in a range
+    /// of 6…30, the only non-integral default wide enough for the rounding rule
+    /// to move. Under document scope it created `documents.json` and detached
+    /// that document from the global default for good.
+    ///
+    /// Asserted over all of them, not just that one: the next 13.5 fails here
+    /// rather than in someone's `documents.json`.
+    @Test("Seeding a field with the value it already holds writes nothing")
+    func seedingIsNotAnEdit() {
+        for definition in numeric {
+            let current = definition.value.number!
+            #expect(NumberEdit.typing(SettingsCSS.format(current), current: current,
+                                      definition: definition) == nil,
+                    "\(definition.key) writes an override just for being looked at")
+            #expect(NumberEdit.blurring(current, current: current, definition: definition) == nil,
+                    "\(definition.key) writes an override when the field loses focus")
+        }
+    }
+
+    @Test("A real edit is still written, and still constrained")
+    func editsAreWritten() {
+        let width = SettingsCatalogue.byKey["footnotes.marginWidth"]!
+        #expect(NumberEdit.typing("20", current: 13.5, definition: width) == 20)
+        // Out of range while typing is not yet an edit: a reader on their way
+        // to 18 passes through 1.
+        #expect(NumberEdit.typing("1", current: 13.5, definition: width) == nil)
+        // …but on blur it is clamped rather than ignored.
+        #expect(NumberEdit.blurring(1, current: 13.5, definition: width) == width.range?.lowerBound)
+        // A wide range rounds; a narrow one keeps two places.
+        let size = SettingsCatalogue.byKey["footnotes.size"]!
+        #expect(NumberEdit.typing("0.95", current: 0.9, definition: size) == 0.95)
+    }
+}
+
+/// Everything the Settings window says out loud.
+@Suite("Settings copy (§8.2)")
+struct SettingsCopyTests {
+    /// The `note:` and `unavailable:` strings are rendered verbatim as row
+    /// subtitles and read aloud by VoiceOver, and they were written for the
+    /// spec's author: Settings opened on Page, whose first row read
+    /// "Front Matter — Changes the DOM (§4.3)", and Footnotes ▸ Placement —
+    /// the control BRIEF.md names most explicitly — was subtitled "Moves
+    /// elements between parents (§3.5)". Eight of sixteen panes carried
+    /// something like it.
+    @Test("No setting explains itself to the reader in spec sections or implementation terms")
+    func copyIsForTheReader() {
+        let jargon = ["§", "DOM", "HSplitView", "NSTextView", "WKWebView",
+                      "stylesheet", "custom property", "viewport"]
+        for definition in SettingsCatalogue.all {
+            for (kind, text) in [("note", definition.note),
+                                 ("unavailable", definition.unavailable)] {
+                guard let text else { continue }
+                for term in jargon {
+                    #expect(!text.contains(term),
+                            "\(definition.key)'s \(kind) says “\(term)” to the reader: \(text)")
+                }
+            }
+        }
+    }
+}
+
 // MARK: - §8.1 Scope
 
 @MainActor

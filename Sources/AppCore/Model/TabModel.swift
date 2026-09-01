@@ -54,6 +54,32 @@ public final class TabModel: Identifiable {
     /// recreating the file.
     public var isDetached = false
 
+    /// §9.3: the file is there, and this app cannot read it — a permission
+    /// change, or bytes that will not decode. Distinct from `isDetached`,
+    /// which means there is no file: a `chmod 000` reported "no longer there"
+    /// about a file sitting in plain view, and while that banner was up ⌘S was
+    /// diverted to Save As, steering the reader into writing a duplicate.
+    public var isUnreadable = false
+
+    /// §9.3: the last launch died rendering this document, so it has been
+    /// restored without a preview rather than taking the app down again. The
+    /// buffer is whole and editable; the banner offers to try the render.
+    public var renderSuspended = false
+
+    /// §11: this document was made for the reader to type into, so the source
+    /// pane takes the keyboard as soon as it is on screen — ⌘N inherits the
+    /// focus of whichever pane was in front otherwise, and from the preview
+    /// side that means the new document silently swallows everything typed
+    /// into it. Consumed by the editor on the update that shows this tab.
+    /// Not observable: it is set and cleared during a view update, and it
+    /// decides nothing that is drawn.
+    @ObservationIgnored public var wantsEditorFocus = false
+
+    /// §9.3's crash-safe restore. Called with `true` before the render is
+    /// entered and `false` once it has come back; `Persistence` installs it,
+    /// and it stays nil in a test with no store behind it.
+    @ObservationIgnored public var renderBreadcrumb: (@MainActor (Bool) -> Void)?
+
     /// §9.3's non-blocking banner: the file changed underneath a dirty buffer,
     /// so the reader chooses. A clean buffer reloads silently and never sets
     /// this.
@@ -146,6 +172,9 @@ public final class TabModel: Identifiable {
     /// Debounced by default (§4.2); `debounce: .zero` renders immediately, for
     /// the initial load where there is nothing to coalesce.
     public func scheduleRender(debounce: Duration? = nil) {
+        // §9.3: this document was being rendered when the app last died. Until
+        // the reader asks for it again, rendering it is how the app dies again.
+        guard !renderSuspended else { return }
         let debounce = debounce ?? renderDebounce
         renderTask?.cancel()
         renderGeneration += 1
@@ -160,11 +189,19 @@ public final class TabModel: Identifiable {
                 try? await Task.sleep(for: debounce)
                 if Task.isCancelled { return }
             }
+            // §9.3: on disk *before* the call that may not return. A render
+            // that overflows its stack takes the process with it, and this is
+            // the only record left that it was this document (§3.6).
+            self?.renderBreadcrumb?(true)
             // The AST is built, used and discarded inside this call; only the
             // Sendable RenderResult crosses back (§3.6).
             let result = await Task.detached(priority: .userInitiated) {
                 MarkdownPipeline.render(source, options: options, wiki: wiki)
             }.value
+            // Cancellation does not reach the detached child, so this runs for
+            // a superseded render too — which is what keeps the breadcrumb from
+            // accumulating a key per keystroke.
+            self?.renderBreadcrumb?(false)
             await delay(generation)
 
             guard let self, self.isCurrent(generation: generation) else { return }

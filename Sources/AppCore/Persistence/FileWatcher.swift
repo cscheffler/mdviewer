@@ -98,14 +98,21 @@ public final class FileWatcher: @unchecked Sendable {
         let fd = open(url.path, O_EVTONLY)
         guard fd >= 0 else { return }
         descriptor = fd
+        // `.revoke` is what an unmount delivers, and without it ejecting the
+        // volume an open file lives on produced **no event at all**: no banner,
+        // no strike-through, and ⌘S then failed with `The folder "small.md"
+        // doesn't exist`. Verified at kernel level — the same mask plus a plain
+        // `hdiutil detach` was silent, and adding `.revoke` gave
+        // `EVENT raw=64 [revoke]`. External disks, network shares and disk
+        // images are exactly where §9.3's safety net is worth most.
         let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .attrib],
+            fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .attrib, .revoke],
             queue: queue
         )
         source.setEventHandler { [weak self] in
             guard let self else { return }
             let mask = source.data
-            if mask.contains(.delete) || mask.contains(.rename) {
+            if mask.contains(.delete) || mask.contains(.rename) || mask.contains(.revoke) {
                 self.pathVanishedOrMoved()
             } else {
                 self.contentChanged()

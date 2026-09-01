@@ -112,4 +112,54 @@ public struct SettingDefinition: Sendable {
     }
 
     public var isStructural: Bool { effect == .structural }
+
+    /// What the settings window will actually store for a typed or dragged
+    /// number. Sliders over integral ranges should not produce 599.7 for a font
+    /// weight, so a wide range rounds and a narrow one keeps two places.
+    ///
+    /// On `SettingDefinition` rather than inside the control, because
+    /// `NumberEdit` — the rule that decides whether the reader *edited*
+    /// anything — has to ask the same question, and §13 has to be able to ask
+    /// it of all 49 numeric settings without a window on screen.
+    public func constrained(_ n: Double) -> Double {
+        guard let range else { return n }
+        let bounded = min(max(n, range.lowerBound), range.upperBound)
+        return range.upperBound - range.lowerBound >= 20
+            ? bounded.rounded()
+            : (bounded * 100).rounded() / 100
+    }
+}
+
+/// Whether what is in a number field counts as an edit, and what to write.
+///
+/// Pulled out of the view so §13 can reach it. It is the only thing standing
+/// between "the reader opened a pane" and "the reader created a per-document
+/// override" (§8.2), and it got that wrong: seeding the field writes the
+/// default as text, and comparing the *constrained* reading of that text
+/// against the value made `footnotes.marginWidth` — 13.5 in a range of 6…30,
+/// the only non-integral default wide enough to round — look like a change to
+/// 14. Verified twice from a clean store on HEAD 2d34b11: clicking "Footnotes"
+/// in the sidebar and nothing else created `{"footnotes.marginWidth": 14}`,
+/// and under document scope created `documents.json` with it.
+public enum NumberEdit {
+    /// While typing: out of range is not yet an edit, since a reader on their
+    /// way to 18 passes through 1.
+    public static func typing(
+        _ text: String, current: Double, definition: SettingDefinition
+    ) -> Double? {
+        guard let typed = Double(text), definition.range?.contains(typed) ?? true else { return nil }
+        return blurring(typed, current: current, definition: definition)
+    }
+
+    /// On blur or Return, where an out-of-range value is clamped rather than
+    /// ignored. Nothing is written unless the number itself moved — comparing
+    /// only the constrained value is what made merely looking at a pane an
+    /// edit.
+    public static func blurring(
+        _ typed: Double, current: Double, definition: SettingDefinition
+    ) -> Double? {
+        let clamped = definition.constrained(typed)
+        guard typed != current, clamped != current else { return nil }
+        return clamped
+    }
 }

@@ -18,6 +18,32 @@ struct DocumentBanner: View {
             ) {
                 Button("Save As…") { DocumentActions.saveAs(tab, in: workspace) }
             }
+        } else if tab.isUnreadable {
+            // Deliberately not the detached banner: the file is there, ⌘S will
+            // reach it, and offering Save As here sends the reader off to write
+            // a duplicate of a file that only needs its permissions back.
+            banner(
+                icon: "lock.document",
+                tint: .orange,
+                message: "MDViewer can’t read this file at the moment — check its permissions. What you have here is unchanged."
+            ) {
+                Button("Try Again") { workspace.persistence?.reload(tab) }
+            }
+        } else if tab.renderSuspended {
+            // §9.3's crash-safe restore. The reader has their text back; what
+            // they have not got is a preview, and they are owed the reason —
+            // silently showing an empty pane is how the loop looked from the
+            // outside in the first place.
+            banner(
+                icon: "exclamationmark.triangle",
+                tint: .orange,
+                message: "MDViewer stopped while rendering this document, so it has been opened without its preview. Your text is here and safe to edit."
+            ) {
+                Button("Render Anyway") {
+                    tab.renderSuspended = false
+                    tab.scheduleRender(debounce: .zero)
+                }
+            }
         } else if tab.externalChange != nil {
             banner(
                 icon: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90",

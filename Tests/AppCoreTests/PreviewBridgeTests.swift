@@ -214,6 +214,55 @@ struct PreviewBridgeTests {
         #expect(after != nil)
         #expect(abs((after ?? 0) - anchorTop) <= 1, "the anchored block must not move")
     }
+
+    /// The other side of the same rule. Re-anchoring is right for an edit below
+    /// the fold and wrong for a block prepended *above* a reader who is at the
+    /// top: §8.3's Front Matter ▸ Show as Metadata inserts at index 0, and the
+    /// restore scrolled the page down by exactly the new block's height to keep
+    /// the old first block still. Verified in a real web view with the app's
+    /// own shell — scrollY went 0 → 89, every metadata row landed above the
+    /// viewport, and the setting looked completely inert.
+    @Test("A block inserted above a reader at the top of the page is visible")
+    func aPrependedBlockIsVisibleFromTheTop() async throws {
+        let webView = try await loadedWebView(height: 400)
+        let body = (1...60).map { "Paragraph \($0).\n\n" }.joined()
+        let keys = try await apply(body, to: webView)
+        #expect(try await webView.evaluateJavaScript("Math.round(window.scrollY)") as? Int == 0)
+
+        let blocks = MarkdownPipeline.render("# Prepended metadata\n\n" + body).blocks
+        _ = try await apply(blocks, to: webView, knowing: keys)
+
+        let scrolled = try await webView.evaluateJavaScript("Math.round(window.scrollY)") as? Int
+        #expect(scrolled == 0, "the page scrolled to \(scrolled ?? -1), hiding the new block")
+        let top = try await webView.evaluateJavaScript(
+            "Math.round(document.querySelector('#content > *').getBoundingClientRect().top)") as? Int
+        #expect((top ?? -999) >= 0, "the new first block sits above the viewport")
+    }
+
+    /// §4.3's fast path sets custom properties in place and re-renders nothing,
+    /// so the page keeps its pixel `scrollTop` while every block changes height.
+    /// Measured in the running app: 16 → 24 px moved the preview three sections
+    /// away from the source pane, and 24 → 15 px moved it seven — 28% of the
+    /// document. Base size is the single likeliest live settings edit there is.
+    @Test("A base-size change keeps the reader on the same line")
+    func aRestyleKeepsTheLine() async throws {
+        let webView = try await loadedWebView(height: 400)
+        let body = (1...200).map { "Paragraph \($0).\n\n" }.joined()
+        _ = try await apply(body, to: webView)
+        _ = try await webView.evaluateJavaScript("window.scrollTo(0, 1200); 0")
+        try await Task.sleep(for: .milliseconds(120))
+        let before = try await webView.evaluateJavaScript("window.mdv.lineAtTop()") as? Double
+
+        _ = try await webView.callAsyncJavaScript(
+            "return window.mdv.style(vars);",
+            arguments: ["vars": ["--base-size": "24px"]], in: nil, contentWorld: .page)
+        try await Task.sleep(for: .milliseconds(200))
+
+        let after = try await webView.evaluateJavaScript("window.mdv.lineAtTop()") as? Double
+        #expect(before != nil && after != nil)
+        #expect(abs((after ?? 0) - (before ?? 0)) < 2,
+                "the restyle moved the reader from line \(before ?? -1) to \(after ?? -1)")
+    }
 }
 
 /// M2: the assets the scheme handler serves, and what the bridge does with them.
