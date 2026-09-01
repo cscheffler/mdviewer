@@ -13,6 +13,11 @@
   --measure: 42rem;
   --rule: color-mix(in srgb, currentColor 15%, transparent);
   --sunken: color-mix(in srgb, currentColor 6%, transparent);
+  /* §3.5's degradation threshold, as a declared default rather than a second
+     copy in `bridge.js`. The setting overrides it; the two numbers drifting
+     apart is how margin footnotes came to need a wider window than the app
+     ever opens. */
+  --footnote-margin-minimum: 520px;
   /* The five callout accents and the error red are the only colours here that
      cannot be derived from `currentColor` — they carry meaning, not emphasis —
      so they are the only ones that need naming twice. `light-dark()` resolves

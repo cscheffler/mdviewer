@@ -578,6 +578,45 @@ struct PreviewExtensionsTests {
                 "every hoisted note should have kept its node")
     }
 
+    /// §3.5's threshold, checked against the window the app actually opens at.
+    ///
+    /// `marginMinimum` shipped at 660 px while a 50/50 split of the default
+    /// 1100 pt window gives the preview about 549 — so choosing View ▸
+    /// Footnotes ▸ In the Margin on a fresh install put a checkmark on the menu
+    /// item and silently rendered after-block instead. The existing coverage
+    /// asserted margin mode at 700 px and never touched the band the app ships
+    /// in, which is why a default nobody could reach survived nine milestones.
+    ///
+    /// Driven by `MainWindow.defaultPaneWidth` rather than a second literal:
+    /// two independent numbers is how the first one drifted.
+    @Test("Margin footnotes engage at the app's own default window size")
+    func marginModeAtDefaultWindowSize() async throws {
+        let pane = MainWindow.defaultPaneWidth
+        let webView = try await page(Self.footnoteDoc, width: pane, footnotes: .margin)
+
+        // The shipped settings, pushed exactly as `PreviewPane` pushes them.
+        // Without this the page falls back to the stylesheet's own default and
+        // the test guards that number instead of the one the reader has in
+        // effect — which left `footnotes.marginMinimum` free to drift back.
+        let settings = SettingsStore()
+        let variables = settings.previewStyle(for: nil).variables
+        _ = try await webView.callAsyncJavaScript(
+            "return window.mdv.style(vars);",
+            arguments: ["vars": variables], in: nil, contentWorld: .page)
+        try await Task.sleep(for: .milliseconds(150))
+
+        let effective = try await query(webView, "document.body.dataset.footnotes")
+        #expect(effective == "margin", """
+            the default window degrades margin footnotes to \(effective) — \
+            the pane is \(pane) pt and footnotes.marginMinimum is \
+            \(SettingsStore.default("footnotes.marginMinimum").number ?? -1)
+            """)
+        // …and the notes are really beside the text, not merely un-degraded.
+        let placed = try await query(
+            webView, "document.querySelectorAll('#margin-notes .margin-note').length")
+        #expect(placed != "0", "margin mode engaged but placed no notes")
+    }
+
     @Test("margin places notes in the margin, aligned to their reference")
     func marginMode() async throws {
         let webView = try await page(Self.footnoteDoc, width: 1200, footnotes: .margin)

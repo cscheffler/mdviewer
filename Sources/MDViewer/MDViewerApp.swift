@@ -16,7 +16,7 @@ struct MDViewerApp: App {
         Window("MDViewer", id: Self.mainWindowID) {
             RootScene(workspace: appDelegate.workspace, settings: appDelegate.settings)
         }
-        .defaultSize(width: 1100, height: 720)
+        .defaultSize(width: MainWindow.defaultSize.width, height: MainWindow.defaultSize.height)
         .commands {
             AppCommands(workspace: appDelegate.workspace, settings: appDelegate.settings)
         }

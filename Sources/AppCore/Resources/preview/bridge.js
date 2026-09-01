@@ -263,7 +263,11 @@
   // half the window — so the old 900 px was unreachable on a laptop and the
   // mode was permanently degraded. This is the body padding plus a readable
   // text column plus the note column.
-  const MARGIN_MIN_WIDTH_DEFAULT = 660;
+  // Only reached if the stylesheet itself is missing, which means the page is
+  // broken in more fundamental ways. `base.css` declares the real default and
+  // the setting overrides it — this used to be a second copy of the number,
+  // and it was the copy that never got lowered.
+  const MARGIN_MIN_WIDTH_DEFAULT = 520;
 
   // §8.3 lets the reader move the width at which margin notes stop fitting.
   // Read from the custom property rather than passed separately, so there is
